@@ -1458,7 +1458,7 @@ class SettingsView(discord.ui.View):
         self.message: discord.Message | None = None
         self._view_lock = asyncio.Lock()
         if self.profile_cog is not None:
-            back_button = discord.ui.Button(label="Назад к профилю", style=discord.ButtonStyle.secondary, row=1)
+            back_button = discord.ui.Button(label="Назад к профилю", style=discord.ButtonStyle.secondary, row=2)
             back_button.callback = self._go_back_to_profile
             self.add_item(back_button)
 
@@ -1524,6 +1524,13 @@ class SettingsView(discord.ui.View):
                 if role_changed:
                     message += " Роль снята."
             await interaction.followup.send(message, ephemeral=True)
+
+    @discord.ui.button(label="Обновить", style=discord.ButtonStyle.secondary, row=1)
+    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            if not await safe_defer(interaction):
+                return
+            await self._refresh(interaction)
 
 
 class ChannelIdModal(discord.ui.Modal, title="Игровой канал"):
