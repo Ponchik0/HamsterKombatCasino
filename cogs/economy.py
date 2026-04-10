@@ -33,6 +33,7 @@ from utils import (
     has_active_shield,
     record_player_progress,
     safe_defer,
+    safe_edit_original_response,
     send_wrong_channel_message,
 )
 
@@ -486,13 +487,20 @@ class EconomyCog(commands.Cog, name="Economy"):
             await send_wrong_channel_message(interaction)
             return
 
+        if not await safe_defer(interaction):
+            return
+
         target = player or interaction.user
         embed = await self.build_profile_embed(target, interaction.guild_id)
         view = ProfileView(self, interaction.user.id, interaction.guild_id, target.id)
         if target.id != interaction.user.id:
             view.customize_btn.disabled = True
-        await interaction.response.send_message(embed=embed, view=view)
-        view.message = await interaction.original_response()
+        if not await safe_edit_original_response(interaction, content=None, embed=embed, view=view):
+            return
+        try:
+            view.message = await interaction.original_response()
+        except (discord.NotFound, discord.HTTPException):
+            view.message = interaction.message
         return
 
         user = await db.get_user(target.id, interaction.guild_id)
