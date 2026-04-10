@@ -6,11 +6,14 @@ from typing import Any
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
+from cogs.bank import deposit_snapshot
 from cogs.fishing_world import describe_world_lines, get_world_state
+from cogs.house import _refresh_garden_state
 from config import BUSINESSES, COLORS, FISHING_RODS, VIP_LEVELS, get_vip_level
-from database import db, get_user_lock
+from database import db, get_user_lock, supabase
+from inventory_system import get_general_items
 from progression import (
     PROFILE_TITLES,
     SEASON_FREE_REWARDS,
@@ -38,12 +41,15 @@ from utils import (
     get_preferred_guild_text_channel,
     get_kyiv_timezone,
     get_user_preferences,
+    has_active_shield,
+    notification_type_enabled,
     normalize_businesses,
     normalize_datetime,
     resolve_activity_role_id,
     resolve_allowed_channel_id,
     safe_defer,
     safe_edit_original_response,
+    schedule_message_cleanup,
     send_wrong_channel_message,
     smart_notifications_enabled,
 )
@@ -59,6 +65,13 @@ SERVER_ITEMS_PER_PAGE = 3
 VIP_LEVELS_PER_PAGE = 3
 TITLE_ITEMS_PER_PAGE = 3
 KYIV_TZ = get_kyiv_timezone()
+SMART_NOTIFICATION_SETTINGS: dict[str, dict[str, str]] = {
+    "notify_deposit": {"label": "Депозит", "marker": "deposit_ready"},
+    "notify_rent": {"label": "Аренда", "marker": "rent_ready"},
+    "notify_business": {"label": "Бизнес", "marker": "business_ready"},
+    "notify_harvest": {"label": "Урожай", "marker": "harvest_ready"},
+    "notify_daily_streak": {"label": "Daily streak", "marker": "daily_warning"},
+}
 
 
 async def _remember_interaction_message(
@@ -160,6 +173,17 @@ def vip_status_label(current_level: int, level: int) -> str:
     return "Доступен"
 
 
+def general_item_quantity(user: dict[str, Any], item_type: str, code: str) -> int:
+    total = 0
+    for item in get_general_items(user):
+        if str(item.get("item_type") or "") != item_type:
+            continue
+        if str(item.get("code") or "") != code:
+            continue
+        total += int(item.get("quantity", 0) or 0)
+    return total
+
+
 class ExchangeModal(discord.ui.Modal):
     def __init__(self, view: "ShopView", direction: str):
         self.shop_view = view
@@ -232,7 +256,7 @@ class ExchangeModal(discord.ui.Modal):
 
 class _BaseShopView(discord.ui.View):
     def __init__(self, user_id: int, guild_id: int, user_data: dict[str, Any], custom_items: list[dict[str, Any]]):
-        super().__init__(timeout=180)
+        super().__init__(timeout=120)
         self.user_id = user_id
         self.guild_id = guild_id
         self.user_data = user_data or {}
@@ -958,17 +982,18 @@ class _BaseShopView(discord.ui.View):
 
     async def on_timeout(self):
         for child in self.children:
-            if isinstance(child, discord.ui.Button):
+            if hasattr(child, "disabled"):
                 child.disabled = True
         if self.message is not None:
             try:
                 await self.message.edit(view=self)
             except Exception:
                 pass
+            schedule_message_cleanup(self.message, delay_seconds=0)
 
 class BattlePassView(discord.ui.View):
     def __init__(self, user_id: int, guild_id: int):
-        super().__init__(timeout=180)
+        super().__init__(timeout=120)
         self.user_id = user_id
         self.guild_id = guild_id
         self.message: discord.Message | None = None
@@ -1263,13 +1288,14 @@ class BattlePassView(discord.ui.View):
 
     async def on_timeout(self):
         for child in self.children:
-            if isinstance(child, discord.ui.Button):
+            if hasattr(child, "disabled"):
                 child.disabled = True
         if self.message is not None:
             try:
                 await self.message.edit(view=self)
             except Exception:
                 pass
+            schedule_message_cleanup(self.message, delay_seconds=0)
 
 
 # Legacy CleanBattlePassView removed; the active BattlePassView above stays canonical.
@@ -1458,7 +1484,7 @@ class SettingsView(discord.ui.View):
         self.message: discord.Message | None = None
         self._view_lock = asyncio.Lock()
         if self.profile_cog is not None:
-            back_button = discord.ui.Button(label="Назад к профилю", style=discord.ButtonStyle.secondary, row=2)
+            back_button = discord.ui.Button(label="Назад к профилю", style=discord.ButtonStyle.secondary, row=3)
             back_button.callback = self._go_back_to_profile
             self.add_item(back_button)
 
@@ -1493,6 +1519,17 @@ class SettingsView(discord.ui.View):
             await interaction.response.edit_message(embed=embed, view=view)
             await view._remember_message(interaction)
 
+    async def on_timeout(self):
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+            schedule_message_cleanup(self.message, delay_seconds=0)
+
     @discord.ui.button(label="Уведомления", style=discord.ButtonStyle.primary, row=0)
     async def toggle_notifications(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with self._view_lock:
@@ -1501,7 +1538,7 @@ class SettingsView(discord.ui.View):
             enabled = await self.cog.toggle_smart_notifications(self.user_id, self.guild_id)
             await self._refresh(interaction)
             await interaction.followup.send(
-                "Личные уведомления включены." if enabled else "Личные уведомления отключены.",
+                "Умные уведомления включены." if enabled else "Умные уведомления отключены.",
                 ephemeral=True,
             )
 
@@ -1512,7 +1549,8 @@ class SettingsView(discord.ui.View):
                 return
             enabled, role_changed = await self.cog.toggle_auto_casino_role(interaction.user, self.guild_id)
             await self._refresh(interaction)
-            role_id = await resolve_activity_role_id(interaction.guild, self.guild_id)
+            guild = interaction.guild
+            role_id = await resolve_activity_role_id(guild, self.guild_id)
             if enabled:
                 message = "Автовыдача роли активности снова включена."
                 if role_changed:
@@ -1522,10 +1560,36 @@ class SettingsView(discord.ui.View):
             else:
                 message = "Автовыдача роли активности отключена."
                 if role_changed:
-                    message += " Роль снята."
+                    message += " Роль снята и больше не будет выдаваться автоматически."
             await interaction.followup.send(message, ephemeral=True)
 
-    @discord.ui.button(label="Обновить", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.select(
+        placeholder="Переключить конкретное уведомление",
+        min_values=1,
+        max_values=1,
+        row=1,
+        options=[
+            discord.SelectOption(label="Депозит", value="notify_deposit", emoji="🏦"),
+            discord.SelectOption(label="Аренда", value="notify_rent", emoji="🏠"),
+            discord.SelectOption(label="Бизнес", value="notify_business", emoji="🏢"),
+            discord.SelectOption(label="Урожай", value="notify_harvest", emoji="🌱"),
+            discord.SelectOption(label="Daily streak", value="notify_daily_streak", emoji="⏰"),
+        ],
+    )
+    async def notification_type_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+        async with self._view_lock:
+            if not await safe_defer(interaction):
+                return
+            preference_key = select.values[0]
+            enabled = await self.cog.toggle_notification_type(self.user_id, self.guild_id, preference_key)
+            await self._refresh(interaction)
+            label = SMART_NOTIFICATION_SETTINGS.get(preference_key, {}).get("label", "Уведомление")
+            await interaction.followup.send(
+                f"Уведомление «{label}» {'включено' if enabled else 'выключено'}.",
+                ephemeral=True,
+            )
+
+    @discord.ui.button(label="Обновить", style=discord.ButtonStyle.secondary, row=2)
     async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with self._view_lock:
             if not await safe_defer(interaction):
@@ -1550,10 +1614,12 @@ class ChannelIdModal(discord.ui.Modal, title="Игровой канал"):
         if not raw_value.isdigit():
             await interaction.response.send_message("Нужен числовой ID текстового канала.", ephemeral=True)
             return
+
         guild = interaction.guild
         if guild is None:
             await interaction.response.send_message("Эта настройка доступна только на сервере.", ephemeral=True)
             return
+
         channel = guild.get_channel(int(raw_value))
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("Канал не найден или это не текстовый канал.", ephemeral=True)
@@ -1586,10 +1652,12 @@ class ActivityRoleModal(discord.ui.Modal, title="Роль активности")
         if not raw_value.isdigit():
             await interaction.response.send_message("Нужен числовой ID роли.", ephemeral=True)
             return
+
         guild = interaction.guild
         if guild is None:
             await interaction.response.send_message("Эта настройка доступна только на сервере.", ephemeral=True)
             return
+
         role = guild.get_role(int(raw_value))
         if role is None:
             await interaction.response.send_message("Роль с таким ID не найдена на этом сервере.", ephemeral=True)
@@ -1632,6 +1700,17 @@ class ServerSettingsView(discord.ui.View):
             return
         await self._remember_message(interaction)
 
+    async def on_timeout(self):
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+            schedule_message_cleanup(self.message, delay_seconds=0)
+
     @discord.ui.button(label="Задать канал", style=discord.ButtonStyle.primary, row=0)
     async def set_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ChannelIdModal(self))
@@ -1669,6 +1748,83 @@ class ServerSettingsView(discord.ui.View):
 class UserCog(commands.Cog, name="User"):
     def __init__(self, bot):
         self.bot = bot
+        self._smart_notification_markers: dict[tuple[int, int, str], str] = {}
+        if not self.smart_notifications_loop.is_running():
+            self.smart_notifications_loop.start()
+
+    def cog_unload(self):
+        self.smart_notifications_loop.cancel()
+
+    def _notification_marker_changed(self, user_id: int, guild_id: int, key: str, marker: str | None) -> bool:
+        marker_key = (int(user_id), int(guild_id), key)
+        if not marker:
+            self._smart_notification_markers.pop(marker_key, None)
+            return False
+
+        previous = self._smart_notification_markers.get(marker_key)
+        self._smart_notification_markers[marker_key] = marker
+        return previous != marker
+
+    def _clear_notification_markers_for_user(self, user_id: int, guild_id: int) -> None:
+        prefix = (int(user_id), int(guild_id))
+        stale_keys = [key for key in self._smart_notification_markers if key[:2] == prefix]
+        for key in stale_keys:
+            self._smart_notification_markers.pop(key, None)
+
+    def _clear_notification_marker(self, user_id: int, guild_id: int, key: str) -> None:
+        self._smart_notification_markers.pop((int(user_id), int(guild_id), key), None)
+
+    async def build_settings_embed(self, member: discord.Member | discord.User, guild_id: int) -> discord.Embed:
+        user = await db.get_user(member.id, guild_id)
+        preferences = get_user_preferences(user or {})
+        auto_role = bool(preferences.get("auto_casino_role", True))
+        notifications = bool(preferences.get("smart_notifications", True))
+        notification_lines = [
+            f"• {config['label']}: **{'Вкл' if bool(preferences.get(key, True)) else 'Выкл'}**"
+            for key, config in SMART_NOTIFICATION_SETTINGS.items()
+        ]
+
+        channel_id = await resolve_allowed_channel_id(member.guild if isinstance(member, discord.Member) else None, guild_id)
+        channel_text = f"<#{channel_id}>" if channel_id is not None else "Любой текстовый канал сервера"
+
+        role_text = "Админ ещё не настроил роль активности."
+        if isinstance(member, discord.Member):
+            role_id = await resolve_activity_role_id(member.guild, guild_id)
+            role = member.guild.get_role(role_id) if role_id is not None else None
+            if role is not None:
+                has_role = role in member.roles
+                status = "есть" if has_role else "нет"
+                role_text = f"{role.mention} • сейчас: **{status}**"
+
+        embed = discord.Embed(
+            title="⚙️ Личные настройки",
+            description="Здесь ты управляешь уведомлениями и своей ролью активности.",
+            color=COLORS["info"],
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+        embed.add_field(
+            name="Умные уведомления",
+            value=(
+                f"Статус: **{'Включены' if notifications else 'Выключены'}**\n"
+                f"Канал: {channel_text}\n"
+                "Следят за депозитом, арендой, бизнесами, урожаем и почти сгорающим daily streak.\n\n"
+                "**Отдельные типы:**\n"
+                + "\n".join(notification_lines)
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Роль активности",
+            value=(
+                f"Статус: **{'Включена' if auto_role else 'Выключена'}**\n"
+                f"Текущая роль: {role_text}\n"
+                "Если отключить, роль снимется и больше не будет выдаваться автоматически."
+            ),
+            inline=False,
+        )
+        embed.set_footer(text="Сверху общий тумблер, ниже можно отключать отдельные типы уведомлений.")
+        return embed
 
     def make_settings_view(
         self,
@@ -1691,7 +1847,6 @@ class UserCog(commands.Cog, name="User"):
 
     async def build_server_settings_embed(self, guild: discord.Guild) -> discord.Embed:
         settings = await get_guild_runtime_settings(guild.id)
-        settings_present = bool(settings.get("settings_present"))
         configured_channel_id = settings.get("allowed_channel_id")
         configured_role_id = settings.get("activity_role_id")
         active_channel_id = await resolve_allowed_channel_id(guild, guild.id)
@@ -1700,19 +1855,21 @@ class UserCog(commands.Cog, name="User"):
         channel_text = "Не задан. Команды можно использовать в любом текстовом канале."
         if active_channel_id is not None:
             channel_text = f"<#{active_channel_id}>"
-            if not settings_present and configured_channel_id is None:
-                channel_text += "\nСейчас используется старый базовый канал по умолчанию."
         elif configured_channel_id is not None:
-            channel_text = f"`{configured_channel_id}` не найден.\nЗадай новый текстовый канал или сними ограничение."
+            channel_text = (
+                f"`{configured_channel_id}` не найден.\n"
+                "Задай новый текстовый канал или сними ограничение."
+            )
 
         role_text = "Не задана. Бот не будет автоматически выдавать роль за активность."
         if active_role_id is not None:
             role = guild.get_role(active_role_id)
             role_text = role.mention if role is not None else f"`{active_role_id}`"
-            if not settings_present and configured_role_id is None:
-                role_text += "\nСейчас используется старая базовая роль по умолчанию."
         elif configured_role_id is not None:
-            role_text = f"`{configured_role_id}` не найдена.\nЗадай новую роль или отключи автовыдачу роли."
+            role_text = (
+                f"`{configured_role_id}` не найдена.\n"
+                "Задай новую роль или отключи автовыдачу роли на сервере."
+            )
 
         embed = discord.Embed(
             title="⚙️ Настройки сервера",
@@ -1726,56 +1883,30 @@ class UserCog(commands.Cog, name="User"):
             embed.set_author(name=guild.name)
         embed.add_field(
             name="Игровой канал",
-            value=f"{channel_text}\nЕсли канал указан, игровые команды работают только там.",
+            value=(
+                f"{channel_text}\n"
+                "Если канал указан, все игровые команды работают только там."
+            ),
             inline=False,
         )
         embed.add_field(
             name="Роль активности",
-            value=f"{role_text}\nВыдаётся при активности с ботом, если игрок не отключил это в `/profile`.",
+            value=(
+                f"{role_text}\n"
+                "Выдаётся при активности с ботом, если игрок не отключил это у себя в `/profile`."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Как это работает",
+            value=(
+                "• `/setting` — серверные настройки админа\n"
+                "• `/profile` → `Настройки` — личные уведомления и авто-роль\n"
+                "• без настроенного канала бот доступен в любом текстовом канале"
+            ),
             inline=False,
         )
         embed.set_footer(text="Вводи ID текстового канала и ID роли кнопками ниже.")
-        return embed
-
-    async def build_settings_embed(self, member: discord.Member | discord.User, guild_id: int) -> discord.Embed:
-        user = await db.get_user(member.id, guild_id)
-        preferences = get_user_preferences(user or {})
-        notifications = bool(preferences.get("smart_notifications", True))
-        auto_role = bool(preferences.get("auto_casino_role", True))
-        channel_id = await resolve_allowed_channel_id(member.guild if isinstance(member, discord.Member) else None, guild_id)
-        channel_text = f"<#{channel_id}>" if channel_id is not None else "Любой текстовый канал сервера"
-
-        role_text = "Админ ещё не настроил роль активности."
-        if isinstance(member, discord.Member):
-            role_id = await resolve_activity_role_id(member.guild, guild_id)
-            role = member.guild.get_role(role_id) if role_id is not None else None
-            if role is not None:
-                role_text = f"{role.mention} • сейчас: **{'есть' if role in member.roles else 'нет'}**"
-
-        embed = discord.Embed(
-            title="⚙️ Личные настройки",
-            description="Здесь ты управляешь уведомлениями и своей ролью активности.",
-            color=COLORS["info"],
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
-        embed.add_field(
-            name="Уведомления",
-            value=(
-                f"Статус: **{'Включены' if notifications else 'Выключены'}**\n"
-                f"Игровой канал: {channel_text}"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="Роль активности",
-            value=(
-                f"Статус: **{'Включена' if auto_role else 'Выключена'}**\n"
-                f"Текущая роль: {role_text}"
-            ),
-            inline=False,
-        )
-        embed.set_footer(text="Серверные параметры задаются через /setting.")
         return embed
 
     async def toggle_smart_notifications(self, user_id: int, guild_id: int) -> bool:
@@ -1787,6 +1918,27 @@ class UserCog(commands.Cog, name="User"):
             new_value = not bool(preferences.get("smart_notifications", True))
             preferences["smart_notifications"] = new_value
             await db.update_user(user_id, guild_id, {"game_stats": user.get("game_stats", {})})
+
+        if not new_value:
+            self._clear_notification_markers_for_user(user_id, guild_id)
+        return new_value
+
+    async def toggle_notification_type(self, user_id: int, guild_id: int, preference_key: str) -> bool:
+        if preference_key not in SMART_NOTIFICATION_SETTINGS:
+            return True
+
+        async with get_user_lock(user_id):
+            user = await db.get_user(user_id, guild_id)
+            if not user:
+                return True
+            preferences = get_user_preferences(user)
+            new_value = not bool(preferences.get(preference_key, True))
+            preferences[preference_key] = new_value
+            await db.update_user(user_id, guild_id, {"game_stats": user.get("game_stats", {})})
+
+        if not new_value:
+            marker_key = SMART_NOTIFICATION_SETTINGS[preference_key]["marker"]
+            self._clear_notification_marker(user_id, guild_id, marker_key)
         return new_value
 
     async def toggle_auto_casino_role(self, member: discord.Member | discord.User, guild_id: int) -> tuple[bool, bool]:
@@ -1813,7 +1965,156 @@ class UserCog(commands.Cog, name="User"):
                         role_changed = True
                 except Exception:
                     pass
+
+        if not new_value:
+            self._clear_notification_markers_for_user(member.id, guild_id)
         return new_value, role_changed
+
+    def _get_business_ready_marker(self, user: dict[str, Any], now: datetime) -> tuple[int, str | None]:
+        ready_tokens: list[str] = []
+        businesses = normalize_businesses(user.get("businesses", {}))
+        for business_id, entries in businesses.items():
+            business = BUSINESSES.get(int(business_id)) if str(business_id).isdigit() else None
+            if business is None:
+                continue
+            for index, entry in enumerate(entries):
+                last_collect = normalize_datetime(entry.get("last_collect") or entry.get("last_collected"))
+                if last_collect is None or last_collect + timedelta(hours=int(business["time"])) <= now:
+                    marker = "none" if last_collect is None else last_collect.isoformat()
+                    ready_tokens.append(f"{business_id}:{index}:{marker}")
+        if not ready_tokens:
+            return 0, None
+        ready_tokens.sort()
+        return len(ready_tokens), "|".join(ready_tokens)
+
+    def _get_daily_warning_marker(self, user: dict[str, Any], now: datetime) -> str | None:
+        last_daily = normalize_datetime(user.get("last_daily"))
+        daily_streak = int(user.get("daily_streak", 0) or 0)
+        if last_daily is None or daily_streak <= 0:
+            return None
+
+        streak_expires_at = last_daily + timedelta(hours=48)
+        warning_at = streak_expires_at - timedelta(hours=2)
+        if warning_at <= now < streak_expires_at:
+            return last_daily.isoformat()
+        return None
+
+    async def _get_notification_channel(self, guild_id: int) -> discord.TextChannel | None:
+        return await get_preferred_guild_text_channel(self.bot, guild_id)
+
+    async def _build_smart_notification_lines(self, user: dict[str, Any], guild_id: int, now: datetime) -> list[str]:
+        user_id = int(user.get("user_id", 0) or 0)
+        if user_id <= 0:
+            return []
+
+        lines: list[str] = []
+        deposit_enabled = notification_type_enabled(user, "notify_deposit")
+        rent_enabled = notification_type_enabled(user, "notify_rent")
+        business_enabled = notification_type_enabled(user, "notify_business")
+        harvest_enabled = notification_type_enabled(user, "notify_harvest")
+        daily_enabled = notification_type_enabled(user, "notify_daily_streak")
+
+        deposit = deposit_snapshot(user)
+        deposit_marker = deposit["matures_at"].isoformat() if deposit["active"] and deposit["matured"] and deposit["matures_at"] else None
+        if deposit_enabled and self._notification_marker_changed(user_id, guild_id, "deposit_ready", deposit_marker):
+            lines.append("🏦 Депозит созрел и готов к выдаче через `/bank`.")
+        elif not deposit_enabled:
+            self._notification_marker_changed(user_id, guild_id, "deposit_ready", None)
+
+        auto_collect_state = get_business_autocollect_state(user)
+        if business_enabled and not auto_collect_state.get("enabled"):
+            business_count, business_marker = self._get_business_ready_marker(user, now)
+            if self._notification_marker_changed(user_id, guild_id, "business_ready", business_marker):
+                lines.append(f"🏢 Бизнесы готовы к сбору: **{business_count}** шт.")
+        else:
+            self._notification_marker_changed(user_id, guild_id, "business_ready", None)
+
+        house_cog = self.bot.get_cog("House")
+        if house_cog is not None:
+            rental_state = house_cog._rental_status(user)
+            ready_rentals = rental_state.get("ready_rentals", [])
+            rent_marker = "|".join(sorted(str(rental.get("id")) for rental in ready_rentals if rental.get("id"))) or None
+            if rent_enabled and self._notification_marker_changed(user_id, guild_id, "rent_ready", rent_marker):
+                lines.append(f"🏠 Аренда готова к сбору: **{len(ready_rentals)}** заявок.")
+            elif not rent_enabled:
+                self._notification_marker_changed(user_id, guild_id, "rent_ready", None)
+
+            game_stats = user.get("game_stats") if isinstance(user.get("game_stats"), dict) else {}
+            systems = game_stats.get("_systems") if isinstance(game_stats, dict) else {}
+            house_state = systems.get("house") if isinstance(systems, dict) else {}
+            if isinstance(house_state, dict):
+                refreshed_plots = _refresh_garden_state(house_state, now)
+                ready_plot_tokens = [
+                    f"{index}:{plot.get('crop_code')}"
+                    for index, plot in enumerate(refreshed_plots)
+                    if isinstance(plot, dict) and str(plot.get("state") or "") == "ready"
+                ]
+                harvest_marker = "|".join(ready_plot_tokens) or None
+                if harvest_enabled and self._notification_marker_changed(user_id, guild_id, "harvest_ready", harvest_marker):
+                    lines.append(f"🌱 Урожай готов: **{len(ready_plot_tokens)}** грядок можно собрать.")
+                elif not harvest_enabled:
+                    self._notification_marker_changed(user_id, guild_id, "harvest_ready", None)
+        else:
+            self._notification_marker_changed(user_id, guild_id, "rent_ready", None)
+            self._notification_marker_changed(user_id, guild_id, "harvest_ready", None)
+
+        daily_warning_marker = self._get_daily_warning_marker(user, now)
+        if daily_enabled and self._notification_marker_changed(user_id, guild_id, "daily_warning", daily_warning_marker):
+            lines.append("⏰ Daily streak почти сгорает. Забери `/daily`, чтобы не потерять серию.")
+        elif not daily_enabled:
+            self._notification_marker_changed(user_id, guild_id, "daily_warning", None)
+
+        return lines
+
+    @tasks.loop(minutes=2)
+    async def smart_notifications_loop(self):
+        try:
+            result = await asyncio.to_thread(
+                lambda: supabase.table("users").select(
+                    "user_id,guild_id,deposit_amount,deposit_rate,deposit_start,deposit_days,last_daily,daily_streak,vip_level,businesses,game_stats"
+                ).execute()
+            )
+        except Exception as exc:
+            print(f"Smart notifications loop error: {exc}")
+            return
+
+        now = datetime.now(timezone.utc)
+        for row in result.data or []:
+            user_id = int(row.get("user_id") or 0)
+            guild_id = int(row.get("guild_id") or 0)
+            if user_id <= 0 or guild_id <= 0:
+                continue
+            if not smart_notifications_enabled(row):
+                self._clear_notification_markers_for_user(user_id, guild_id)
+                continue
+
+            lines = await self._build_smart_notification_lines(row, guild_id, now)
+            if not lines:
+                continue
+
+            channel = await self._get_notification_channel(guild_id)
+            if channel is None:
+                continue
+
+            embed = discord.Embed(
+                title="🔔 Умные уведомления",
+                description="\n".join(f"▸ {line}" for line in lines),
+                color=COLORS["info"],
+                timestamp=now,
+            )
+            embed.set_footer(text="Эти уведомления можно отключить через /profile → Настройки.")
+            try:
+                await channel.send(
+                    f"<@{user_id}>",
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+            except Exception:
+                continue
+
+    @smart_notifications_loop.before_loop
+    async def before_smart_notifications_loop(self):
+        await self.bot.wait_until_ready()
 
     @staticmethod
     def _timer_value(now: datetime, ready_at: datetime | None, ready_label: str = "Готово") -> str:
@@ -1831,11 +2132,6 @@ class UserCog(commands.Cog, name="User"):
 
     @staticmethod
     def _fish_cooldown_minutes(user: dict[str, Any]) -> int:
-        fishing = ((user.get("game_stats") or {}).get("_systems") or {}).get("fishing") or {}
-        bait_key = fishing.get("equipped_bait")
-        bait_stock = fishing.get("bait_stock", {})
-        if bait_key and int(bait_stock.get(bait_key, 0) or 0) > 0:
-            return 0
         current_rod = str(user.get("fishing_rod", "none") or "none")
         vip = get_vip_level(int(user.get("vip_level", 0) or 0))
         base_cd = 10
@@ -1858,6 +2154,12 @@ class UserCog(commands.Cog, name="User"):
             tzinfo=KYIV_TZ,
         ).astimezone(timezone.utc)
 
+    @staticmethod
+    def _dashboard_status(now: datetime, ready_at: datetime | None, ready_label: str = "Готово") -> str:
+        if ready_at is None or ready_at <= now:
+            return ready_label
+        return f"Через {format_discord_deadline(ready_at)}"
+
     async def _open_battle_pass(self, interaction: discord.Interaction):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
@@ -1867,8 +2169,7 @@ class UserCog(commands.Cog, name="User"):
         await interaction.response.send_message(embed=await view.build_embed(), view=view)
         view.message = await interaction.original_response()
 
-    @app_commands.command(name="shop", description="Открыть магазин")
-    async def shop(self, interaction: discord.Interaction):
+    async def open_legacy_shop(self, interaction: discord.Interaction):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
             return
@@ -1886,22 +2187,6 @@ class UserCog(commands.Cog, name="User"):
     @app_commands.command(name="bp", description="Быстро открыть боевой пропуск")
     async def bp(self, interaction: discord.Interaction):
         await self._open_battle_pass(interaction)
-
-    @app_commands.command(name="setting", description="Настроить канал и роль активности для сервера")
-    async def setting(self, interaction: discord.Interaction):
-        guild = interaction.guild
-        member = interaction.user if isinstance(interaction.user, discord.Member) else None
-        if guild is None or member is None:
-            await interaction.response.send_message("Эта команда доступна только внутри сервера.", ephemeral=True)
-            return
-        if not (member.guild_permissions.manage_guild or member.guild_permissions.administrator):
-            await interaction.response.send_message("Нужны права `Управление сервером`.", ephemeral=True)
-            return
-
-        view = ServerSettingsView(self, interaction.user.id, guild.id)
-        embed = await self.build_server_settings_embed(guild)
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-        view.message = await interaction.original_response()
 
     @app_commands.command(name="timers", description="Показать таймеры и состояние игровых систем")
     async def timers(self, interaction: discord.Interaction):
@@ -1996,65 +2281,144 @@ class UserCog(commands.Cog, name="User"):
         rod_name = FISHING_RODS.get(str(user.get("fishing_rod", "none") or "none"), FISHING_RODS["none"])["name"]
         next_event = fishing_world["next_event_window"]
 
-        world_lines = describe_world_lines(fishing_world)
-        world_lines.extend(
-            [
-                f"Следующая смена времени: {format_discord_deadline(fishing_world['next_phase_change_at'])}",
-                f"Следующая погода: {format_discord_deadline(fishing_world['next_weather_change_at'])}",
-                f"Следующий хот-спот: {format_discord_deadline(fishing_world['next_hotspot_change_at'])}",
-            ]
+        ready_count = sum(
+            1
+            for ready_at in (daily_ready, hourly_ready, work_ready, crime_ready, slut_ready)
+            if ready_at is None
         )
+        if fish_cd <= 0 or fish_ready is None:
+            ready_count += 1
+        if ready_businesses > 0:
+            ready_count += 1
+        if basement_text.startswith("**Готово:**"):
+            ready_count += 1
+        if rent_text.startswith("**Готово:**"):
+            ready_count += 1
+
+        fishing_status = "Без кд" if fish_cd <= 0 else self._dashboard_status(now, fish_ready)
         if fishing_world["active_event"] is not None:
-            world_lines.append(f"Конец ивента: {format_discord_deadline(fishing_world['active_event']['end_at'].astimezone(timezone.utc))}")
+            event_status = f"Активен `{fishing_world['active_event']['name']}` до {format_discord_deadline(fishing_world['active_event']['end_at'].astimezone(timezone.utc))}"
         elif next_event is not None:
-            world_lines.append(f"Следующее ивент-окно: {format_discord_deadline(next_event['start_at'].astimezone(timezone.utc))}")
+            event_status = f"Следующее окно {format_discord_deadline(next_event['start_at'].astimezone(timezone.utc))}"
         else:
-            world_lines.append("Следующее ивент-окно: пока не найдено")
+            event_status = "Следующее окно пока не найдено"
+
+        shield_until = normalize_datetime(user.get("shield_until"))
+        shield_text = "Не активна"
+        if has_active_shield(user) and shield_until is not None:
+            shield_text = f"Активна до {format_discord_deadline(shield_until)}"
+
+        game_stats = user.get("game_stats") if isinstance(user.get("game_stats"), dict) else {}
+        systems = game_stats.get("_systems") if isinstance(game_stats, dict) else {}
+        house_state = systems.get("house") if isinstance(systems, dict) else {}
+        garden = house_state.get("garden") if isinstance(house_state, dict) and isinstance(house_state.get("garden"), dict) else {}
+        plots = garden.get("plots") if isinstance(garden.get("plots"), list) else []
+        ready_plots = sum(1 for plot in plots if isinstance(plot, dict) and str(plot.get("state") or "") == "ready")
+        dry_plots = sum(1 for plot in plots if isinstance(plot, dict) and str(plot.get("state") or "") == "dry")
+        active_plots = sum(1 for plot in plots if isinstance(plot, dict) and plot.get("crop_code"))
+        if basement_text == "Дом не куплен":
+            garden_text = "Дом не куплен"
+        elif active_plots <= 0:
+            garden_text = "Нет посадок"
+        elif ready_plots > 0:
+            garden_text = f"Готово: {ready_plots} гряд."
+        elif dry_plots > 0:
+            garden_text = f"Нужен полив: {dry_plots} гряд."
+        else:
+            garden_text = f"Растёт: {active_plots} гряд."
+
+        economy_lines = [
+            f"• /daily — {self._dashboard_status(now, daily_ready)}",
+            f"• /hourly — {self._dashboard_status(now, hourly_ready)}",
+            f"• /work — {self._dashboard_status(now, work_ready)}",
+        ]
+        activity_lines = [
+            f"• /crime — {self._dashboard_status(now, crime_ready)}",
+            f"• /slut — {self._dashboard_status(now, slut_ready)}",
+            f"• Теневая страховка — {shield_text}",
+        ]
+        fishing_lines = [
+            f"• Заброс — {fishing_status}",
+            f"• Погода — {describe_world_lines(fishing_world)[1].replace('• ', '')}",
+            f"• Ивент — {event_status}",
+        ]
+        business_lines = [
+            f"• Ручной сбор — {business_collect_text.replace('**', '')}",
+            f"• Автосбор — {auto_collect_text.replace('**', '')}",
+            f"• Всего точек — {total_businesses}",
+        ]
+        house_lines = [
+            f"• Подвал — {basement_text.replace('**', '')}",
+            f"• Аренда — {rent_text.replace('**', '')}",
+            f"• Сад — {garden_text}",
+        ]
+        reset_lines = [
+            f"• Новый daily — {format_discord_deadline(reset_at)}",
+            f"• Смена фазы — {format_discord_deadline(fishing_world['next_phase_change_at'])}",
+            f"• Погода/спот — {format_discord_deadline(fishing_world['next_hotspot_change_at'])}",
+        ]
 
         embed = discord.Embed(
-            title="Таймеры",
-            description="Быстрый дашборд по основным игровым системам аккаунта.",
+            title="⏱️ Панель таймеров",
+            description=(
+                "Самое важное по кулдаунам и системам аккаунта в одном экране.\n"
+                f"Доступно прямо сейчас: **{ready_count}** • Активная удочка: **{rod_name}**"
+            ),
             color=COLORS["info"],
+            timestamp=now,
         )
         embed.add_field(
-            name="Экономика",
-            value=(
-                f"`/daily` - {self._timer_value(now, daily_ready)}\n"
-                f"`/hourly` - {self._timer_value(now, hourly_ready)}\n"
-                f"`/work` - {self._timer_value(now, work_ready)}\n"
-                f"`/crime` - {self._timer_value(now, crime_ready)}\n"
-                f"`/slut` - {self._timer_value(now, slut_ready)}"
-            ),
+            name="💸 Экономика",
+            value="\n".join(economy_lines),
+            inline=True,
+        )
+        embed.add_field(
+            name="🎲 Активности",
+            value="\n".join(activity_lines),
+            inline=True,
+        )
+        embed.add_field(
+            name="🎣 Рыбалка",
+            value="\n".join(fishing_lines),
+            inline=True,
+        )
+        embed.add_field(
+            name="🏢 Бизнесы",
+            value="\n".join(business_lines),
+            inline=True,
+        )
+        embed.add_field(
+            name="🏠 Дом",
+            value="\n".join(house_lines),
             inline=False,
         )
         embed.add_field(
-            name="Активности",
-            value=(
-                f"`/fish` - {('**Без кд с наживкой**' if fish_cd <= 0 else self._timer_value(now, fish_ready))}\n"
-                f"Текущая удочка - **{rod_name}**"
-            ),
+            name="🌙 Сбросы",
+            value="\n".join(reset_lines),
             inline=False,
         )
-        embed.add_field(name="Мир рыбалки", value="\n".join(world_lines), inline=False)
-        embed.add_field(
-            name="Бизнесы",
-            value=(
-                f"Ручной сбор - {business_collect_text}\n"
-                f"Автосбор - {auto_collect_text}\n"
-                f"Всего бизнесов - **{total_businesses}**"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="Дом",
-            value=(
-                f"Подвал - {basement_text}\n"
-                f"Аренда - {rent_text}"
-            ),
-            inline=False,
-        )
-        embed.add_field(name="Следующий сброс", value=f"BP daily - {format_discord_deadline(reset_at)}", inline=False)
+        embed.set_footer(text="Статусы с «Через …» обновляются автоматически через Discord-таймеры.")
         await interaction.response.send_message(embed=embed)
+        try:
+            schedule_message_cleanup(await interaction.original_response())
+        except Exception:
+            pass
+
+    @app_commands.command(name="setting", description="Настроить канал и роль активности для сервера")
+    async def setting(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        member = interaction.user if isinstance(interaction.user, discord.Member) else None
+        if guild is None or member is None:
+            await interaction.response.send_message("Эта команда доступна только внутри сервера.", ephemeral=True)
+            return
+        if not (member.guild_permissions.manage_guild or member.guild_permissions.administrator):
+            await interaction.response.send_message("Нужны права `Управление сервером`.", ephemeral=True)
+            return
+
+        view = ServerSettingsView(self, interaction.user.id, guild.id)
+        embed = await self.build_server_settings_embed(guild)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        view.message = await interaction.original_response()
 
 
 async def setup(bot):

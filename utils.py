@@ -5,9 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from config import (
-    ALLOWED_CHANNEL_ID,
     BUSINESSES,
-    CASINO_ROLE_ID,
     COLORS,
     CRYPTO_TYPES,
     DAILY_QUESTS_POOL,
@@ -30,8 +28,15 @@ def get_kyiv_timezone():
 KYIV_TZ = get_kyiv_timezone()
 DAILY_QUEST_COUNT = 4
 WEEKLY_QUEST_COUNT = 7
+INACTIVE_MESSAGE_DELETE_DELAY = 120
+_MESSAGE_CLEANUP_TASKS: dict[int, asyncio.Task[Any]] = {}
 DEFAULT_USER_PREFERENCES: dict[str, Any] = {
     "smart_notifications": True,
+    "notify_deposit": True,
+    "notify_rent": True,
+    "notify_business": True,
+    "notify_harvest": True,
+    "notify_daily_streak": True,
     "auto_casino_role": True,
 }
 
@@ -149,6 +154,10 @@ def smart_notifications_enabled(user: Dict[str, Any]) -> bool:
     return bool(get_user_preferences(user).get("smart_notifications", True))
 
 
+def notification_type_enabled(user: Dict[str, Any], key: str) -> bool:
+    return bool(get_user_preferences(user).get(key, True))
+
+
 def auto_casino_role_enabled(user: Dict[str, Any]) -> bool:
     return bool(get_user_preferences(user).get("auto_casino_role", True))
 
@@ -170,30 +179,22 @@ async def get_guild_runtime_settings(guild_id: int | None) -> Dict[str, Any]:
 async def resolve_allowed_channel_id(guild: discord.Guild | None, guild_id: int | None) -> int | None:
     settings = await get_guild_runtime_settings(guild_id)
     configured_id = _optional_int(settings.get("allowed_channel_id"))
-    settings_present = bool(settings.get("settings_present"))
     if configured_id is not None:
         if guild is None:
             return configured_id
         channel = guild.get_channel(configured_id)
         return configured_id if isinstance(channel, discord.TextChannel) else None
-
-    if (not settings_present) and guild is not None and isinstance(guild.get_channel(ALLOWED_CHANNEL_ID), discord.TextChannel):
-        return ALLOWED_CHANNEL_ID
     return None
 
 
 async def resolve_activity_role_id(guild: discord.Guild | None, guild_id: int | None) -> int | None:
     settings = await get_guild_runtime_settings(guild_id)
     configured_id = _optional_int(settings.get("activity_role_id"))
-    settings_present = bool(settings.get("settings_present"))
     if configured_id is not None:
         if guild is None:
             return configured_id
         role = guild.get_role(configured_id)
         return configured_id if role is not None else None
-
-    if (not settings_present) and guild is not None and guild.get_role(CASINO_ROLE_ID) is not None:
-        return CASINO_ROLE_ID
     return None
 
 
@@ -245,15 +246,15 @@ async def check_channel(interaction: discord.Interaction) -> bool:
         if interaction.guild_id is not None:
             user_data = await db.get_user(interaction.user.id, interaction.guild_id)
         if interaction.guild:
-            role_id = await resolve_activity_role_id(interaction.guild, interaction.guild_id)
-            role = interaction.guild.get_role(role_id) if role_id is not None else None
+            activity_role_id = await resolve_activity_role_id(interaction.guild, interaction.guild_id)
+            role = interaction.guild.get_role(activity_role_id) if activity_role_id is not None else None
             if (
                 role
                 and isinstance(interaction.user, discord.Member)
                 and role not in interaction.user.roles
                 and auto_casino_role_enabled(user_data or {})
             ):
-                asyncio.create_task(interaction.user.add_roles(role, reason="Автовыдача роли активности"))
+                asyncio.create_task(interaction.user.add_roles(role, reason="Автовыдача роли казино"))
         asyncio.create_task(
             db.sync_global_leaderboard(
                 interaction.user.id,
@@ -266,6 +267,16 @@ async def check_channel(interaction: discord.Interaction) -> bool:
         pass
 
     return True
+
+async def send_wrong_channel_message(interaction: discord.Interaction):
+    """Отправить сообщение о неправильном канале"""
+    embed = discord.Embed(
+        title="❌ НЕПРАВИЛЬНЫЙ КАНАЛ",
+        description=f"⚠️ Вы можете играть только в:\n<#{ALLOWED_CHANNEL_ID}>",
+        color=COLORS['error']
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
 
 async def send_wrong_channel_message(interaction: discord.Interaction):
     """Отправить сообщение о неправильном канале."""
@@ -314,6 +325,36 @@ async def safe_edit_original_response(interaction: discord.Interaction, **kwargs
             return False
     except discord.HTTPException:
         return False
+
+
+async def delete_message_after_delay(message: discord.Message | None, delay_seconds: int = INACTIVE_MESSAGE_DELETE_DELAY) -> None:
+    if message is None:
+        return
+    message_id = int(getattr(message, "id", 0) or 0)
+    try:
+        await asyncio.sleep(max(0, int(delay_seconds)))
+        try:
+            await message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+    except asyncio.CancelledError:
+        raise
+    finally:
+        current_task = _MESSAGE_CLEANUP_TASKS.get(message_id)
+        if current_task is asyncio.current_task():
+            _MESSAGE_CLEANUP_TASKS.pop(message_id, None)
+
+
+def schedule_message_cleanup(message: discord.Message | None, delay_seconds: int = INACTIVE_MESSAGE_DELETE_DELAY) -> asyncio.Task | None:
+    if message is None:
+        return None
+    message_id = int(getattr(message, "id", 0) or 0)
+    existing_task = _MESSAGE_CLEANUP_TASKS.get(message_id)
+    if existing_task is not None and not existing_task.done():
+        existing_task.cancel()
+    task = asyncio.create_task(delete_message_after_delay(message, delay_seconds=delay_seconds))
+    _MESSAGE_CLEANUP_TASKS[message_id] = task
+    return task
 
 
 def has_active_shield(user: Dict[str, Any]) -> bool:
