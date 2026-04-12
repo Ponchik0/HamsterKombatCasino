@@ -414,12 +414,16 @@ class HouseV2View(discord.ui.View):
             ("Крипта", "crypto"),
             ("Аренда", "rent"),
             ("Обустройство", "decor"),
+            ("Улучшения", "upgrades"),
         ]
-        for label, value in buttons:
+        row = 0
+        for i, (label, value) in enumerate(buttons):
+            if i == 5:
+                row = 1
             button = discord.ui.Button(
                 label=label,
                 style=discord.ButtonStyle.primary if self.tab == value else discord.ButtonStyle.secondary,
-                row=0,
+                row=row,
             )
 
             async def callback(interaction: discord.Interaction, target_tab: str = value):
@@ -438,6 +442,8 @@ class HouseV2View(discord.ui.View):
             self._build_crypto_controls()
         elif self.tab == "rent":
             self._build_rent_controls()
+        elif self.tab == "upgrades":
+            self._build_upgrades_controls()
         elif self.tab == "decor":
             self._build_refresh_only()
         else:
@@ -622,8 +628,6 @@ class HouseV2View(discord.ui.View):
         collect_btn = discord.ui.Button(label="Собрать", style=discord.ButtonStyle.success, row=3)
         sell_all_btn = discord.ui.Button(label="Продать всё", style=discord.ButtonStyle.primary, row=3)
         sell_one_btn = discord.ui.Button(label="Продать по монете", style=discord.ButtonStyle.secondary, row=3)
-        upgrade_btn = discord.ui.Button(label="Улучшить подвал", style=discord.ButtonStyle.secondary, row=4)
-        legacy_btn = discord.ui.Button(label="Забрать старый кошелёк", style=discord.ButtonStyle.secondary, row=4)
         back_btn = discord.ui.Button(label="Назад к дому", style=discord.ButtonStyle.secondary, row=4)
         sell_one_btn.disabled = current_focus is None
 
@@ -655,36 +659,17 @@ class HouseV2View(discord.ui.View):
                 await self._swap(interaction, selected_symbol=target_symbol, crypto_section="coins")
                 await self._send_payload(interaction, payload[1])
 
-        async def upgrade_callback(interaction: discord.Interaction):
-            async with self._view_lock:
-                if not await safe_defer(interaction):
-                    return
-                house_cog = self.cog._house_core()
-                payload = await house_cog.upgrade_basement(self.user_id, self.guild_id) if house_cog is not None else (False, "Система дома недоступна.")
-                await self._swap(interaction, crypto_section="coins")
-                await self._send_payload(interaction, payload[1])
-
         async def back_callback(interaction: discord.Interaction):
             async with self._view_lock:
                 if not await safe_defer(interaction):
                     return
                 await self._swap(interaction, tab="home")
 
-        async def legacy_callback(interaction: discord.Interaction):
-            async with self._view_lock:
-                if not await safe_defer(interaction):
-                    return
-                payload = await self.cog.withdraw_legacy_wallet(self.user_id, self.guild_id)
-                await self._swap(interaction, crypto_section="coins")
-                await self._send_payload(interaction, payload[1])
-
         collect_btn.callback = collect_callback
         sell_all_btn.callback = sell_all_callback
         sell_one_btn.callback = sell_one_callback
-        upgrade_btn.callback = upgrade_callback
-        legacy_btn.callback = legacy_callback
         back_btn.callback = back_callback
-        for item in (collect_btn, sell_all_btn, sell_one_btn, upgrade_btn, legacy_btn, back_btn):
+        for item in (collect_btn, sell_all_btn, sell_one_btn, back_btn):
             self.add_item(item)
 
     def _build_crypto_gpu_controls(self):
@@ -713,7 +698,6 @@ class HouseV2View(discord.ui.View):
         install_btn = discord.ui.Button(label="Поставить", style=discord.ButtonStyle.success, row=3)
         store_btn = discord.ui.Button(label="Убрать в сарай", style=discord.ButtonStyle.secondary, row=3)
         sell_btn = discord.ui.Button(label="Продать", style=discord.ButtonStyle.primary, row=3)
-        upgrade_btn = discord.ui.Button(label="Улучшить подвал", style=discord.ButtonStyle.secondary, row=4)
         refresh_btn = discord.ui.Button(label="Обновить", style=discord.ButtonStyle.secondary, row=4)
         back_btn = discord.ui.Button(label="Назад к дому", style=discord.ButtonStyle.secondary, row=4)
 
@@ -741,15 +725,6 @@ class HouseV2View(discord.ui.View):
                 await self._swap(interaction, crypto_section="gpus", selected_gpu=self.selected_gpu)
                 await self._send_payload(interaction, payload[1])
 
-        async def upgrade_callback(interaction: discord.Interaction):
-            async with self._view_lock:
-                if not await safe_defer(interaction):
-                    return
-                house_cog = self.cog._house_core()
-                payload = await house_cog.upgrade_basement(self.user_id, self.guild_id) if house_cog is not None else (False, "Система дома недоступна.")
-                await self._swap(interaction, crypto_section="gpus", selected_gpu=self.selected_gpu)
-                await self._send_payload(interaction, payload[1])
-
         async def refresh_callback(interaction: discord.Interaction):
             async with self._view_lock:
                 if not await safe_defer(interaction):
@@ -765,10 +740,44 @@ class HouseV2View(discord.ui.View):
         install_btn.callback = install_callback
         store_btn.callback = store_callback
         sell_btn.callback = sell_callback
-        upgrade_btn.callback = upgrade_callback
         refresh_btn.callback = refresh_callback
         back_btn.callback = back_callback
-        for item in (install_btn, store_btn, sell_btn, upgrade_btn, refresh_btn, back_btn):
+        for item in (install_btn, store_btn, sell_btn, refresh_btn, back_btn):
+            self.add_item(item)
+
+    def _build_upgrades_controls(self):
+        upgrade_btn = discord.ui.Button(label="Улучшить подвал", style=discord.ButtonStyle.primary, row=2)
+        legacy_btn = discord.ui.Button(label="Старый крипто-кошелек", style=discord.ButtonStyle.secondary, row=2)
+        back_btn = discord.ui.Button(label="Назад к дому", style=discord.ButtonStyle.secondary, row=2)
+
+        async def upgrade_callback(interaction: discord.Interaction):
+            async with self._view_lock:
+                if not await safe_defer(interaction):
+                    return
+                house_cog = self.cog._house_core()
+                payload = await house_cog.upgrade_basement(self.user_id, self.guild_id) if house_cog is not None else (False, "Система дома недоступна.")
+                await self._swap(interaction, tab="upgrades")
+                await self._send_payload(interaction, payload[1])
+
+        async def legacy_callback(interaction: discord.Interaction):
+            async with self._view_lock:
+                if not await safe_defer(interaction):
+                    return
+                payload = await self.cog.withdraw_legacy_wallet(self.user_id, self.guild_id)
+                await self._swap(interaction, tab="upgrades")
+                await self._send_payload(interaction, payload[1])
+
+        async def back_callback(interaction: discord.Interaction):
+            async with self._view_lock:
+                if not await safe_defer(interaction):
+                    return
+                await self._swap(interaction, tab="home")
+
+        upgrade_btn.callback = upgrade_callback
+        legacy_btn.callback = legacy_callback
+        back_btn.callback = back_callback
+
+        for item in (upgrade_btn, legacy_btn, back_btn):
             self.add_item(item)
 
     def _build_rent_controls(self):

@@ -26,6 +26,22 @@ DEPOSIT_TERMS: dict[str, dict[str, Any]] = {
 }
 EARLY_WITHDRAW_PENALTY = 0.10
 
+def add_bank_entry(user: dict[str, Any], type: str, amount: int, description: str):
+    history = user.get("bank_history")
+    if not isinstance(history, list):
+        history = []
+        user["bank_history"] = history
+    
+    history.insert(0, {
+        "type": type,
+        "amount": amount,
+        "description": description,
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    })
+    
+    # Keep last 15 entries
+    user["bank_history"] = history[:15]
+
 
 def format_money(value: int | float) -> str:
     return f"${int(value):,}"
@@ -200,6 +216,7 @@ class BankAmountModal(discord.ui.Modal):
                     f"Наличные: **{format_money(user['balance'])}**\n"
                     f"Банк: **{format_money(user['bank'])}**"
                 )
+                add_bank_entry(user, "deposit_bank", amount, "Пополнение банковского счета")
             else:
                 if int(user.get("bank", 0) or 0) < amount:
                     await interaction.response.send_message("В банке недостаточно денег.", ephemeral=True)
@@ -208,15 +225,18 @@ class BankAmountModal(discord.ui.Modal):
                 user["balance"] = int(user.get("balance", 0) or 0) + amount
                 title = "Деньги сняты"
                 description = (
-                    f"Выведено из банка: **{format_money(amount)}**\n"
-                    f"Наличные: **{format_money(user['balance'])}**\n"
                     f"Банк: **{format_money(user['bank'])}**"
                 )
+                add_bank_entry(user, "withdraw_bank", amount, "Снятие наличных из банка")
 
             await db.update_user(
                 self.bank_view.user_id,
                 self.bank_view.guild_id,
-                {"balance": user["balance"], "bank": user["bank"]},
+                {
+                    "balance": user["balance"], 
+                    "bank": user["bank"],
+                    "bank_history": user.get("bank_history")
+                },
             )
             self.bank_view.user_data = user
 
@@ -276,6 +296,7 @@ class DepositCreateModal(discord.ui.Modal):
             user["deposit_days"] = int(term["days"])
             user["deposit_start"] = datetime.now(timezone.utc).isoformat()
 
+            add_bank_entry(user, "deposit_open", amount, f"Открытие депозита на {term['label']}")
             await db.update_user(
                 self.parent_view.user_id,
                 self.parent_view.guild_id,
@@ -285,6 +306,7 @@ class DepositCreateModal(discord.ui.Modal):
                     "deposit_rate": user["deposit_rate"],
                     "deposit_days": user["deposit_days"],
                     "deposit_start": user["deposit_start"],
+                    "bank_history": user.get("bank_history")
                 },
             )
             self.parent_view.user_data = user
@@ -472,6 +494,7 @@ class BankView(discord.ui.View):
             user["deposit_days"] = 0
             user["deposit_start"] = None
 
+            add_bank_entry(user, "deposit_claim" if not early else "deposit_early", payout, description.split('\n')[0])
             await db.update_user(
                 self.user_id,
                 self.guild_id,
@@ -481,6 +504,7 @@ class BankView(discord.ui.View):
                     "deposit_rate": 0,
                     "deposit_days": 0,
                     "deposit_start": None,
+                    "bank_history": user.get("bank_history")
                 },
             )
             self.user_data = user
@@ -499,6 +523,29 @@ class BankView(discord.ui.View):
     @discord.ui.button(label="💸 Снять", style=discord.ButtonStyle.primary, row=0)
     async def withdraw_bank(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(BankAmountModal(self, "withdraw_bank"))
+
+    @discord.ui.button(label="📜 История", style=discord.ButtonStyle.secondary, row=0)
+    async def history(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            await self.reload_user()
+            history = self.user_data.get("bank_history", [])
+            if not history:
+                await interaction.response.send_message("История операций пуста.", ephemeral=True)
+                return
+            
+            lines = []
+            for entry in history:
+                ts = datetime.fromisoformat(entry["timestamp"]).strftime("%d.%m %H:%M")
+                prefix = "+" if entry["type"] in ["deposit_bank", "deposit_claim", "transfer_received"] else "-"
+                amount_formatted = format_money(entry["amount"])
+                lines.append(f"`{ts}` **{prefix}{amount_formatted}** | {entry['description']}")
+            
+            embed = discord.Embed(
+                title="📜 История банковских операций",
+                description="\n".join(lines),
+                color=COLORS["info"]
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @discord.ui.button(label="🏦 Депозит", style=discord.ButtonStyle.success, row=0)
     async def deposit_action(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -613,8 +660,18 @@ class BankCog(commands.Cog, name="Bank"):
 
                 sender["balance"] = int(sender.get("balance", 0) or 0) - amount
                 receiver["balance"] = int(receiver.get("balance", 0) or 0) + amount
-                await db.update_user(interaction.user.id, interaction.guild_id, {"balance": sender["balance"]})
-                await db.update_user(recipient.id, interaction.guild_id, {"balance": receiver["balance"]})
+                
+                add_bank_entry(sender, "transfer_sent", amount, f"Перевод игроку {recipient.display_name}")
+                add_bank_entry(receiver, "transfer_received", amount, f"Перевод от игрока {interaction.user.display_name}")
+
+                await db.update_user(interaction.user.id, interaction.guild_id, {
+                    "balance": sender["balance"],
+                    "bank_history": sender.get("bank_history")
+                })
+                await db.update_user(recipient.id, interaction.guild_id, {
+                    "balance": receiver["balance"],
+                    "bank_history": receiver.get("bank_history")
+                })
 
         embed = discord.Embed(
             title="Перевод выполнен",

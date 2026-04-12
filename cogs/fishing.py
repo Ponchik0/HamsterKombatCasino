@@ -9,6 +9,8 @@ from discord.ext import commands, tasks
 
 from cogs.house import migrate_legacy_reserved_furniture
 from cogs.mining import FURNITURE_ITEMS, GARDEN_CROPS, _house_state
+from cogs.bank import deposit_snapshot
+from cogs.cases import open_case_from_inventory
 from cogs.fishing_world import (
     CHISINAU_TZ,
     FISHING_BAITS as WORLD_FISHING_BAITS,
@@ -763,14 +765,17 @@ class EnhancedFishShopView(FishShopView):
         await self._remember_message(interaction)
 
 
-class FishingCastView(discord.ui.View):
-    def __init__(self, cog: "FishingCog", user_id: int, guild_id: int):
-        super().__init__(timeout=120)
+class FishingV2View(discord.ui.View):
+    def __init__(self, cog: "FishingCog", user_id: int, guild_id: int, state: str = "menu", last_result_embed: discord.Embed | None = None):
+        super().__init__(timeout=180)
         self.cog = cog
         self.user_id = user_id
         self.guild_id = guild_id
+        self.state = state  # "menu" or "result"
+        self.last_result_embed = last_result_embed
         self.message: discord.Message | None = None
         self._view_lock = asyncio.Lock()
+        self._build_interface()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
@@ -778,68 +783,129 @@ class FishingCastView(discord.ui.View):
             return False
         return True
 
-    async def _remember_message(self, interaction: discord.Interaction):
-        try:
-            self.message = await interaction.original_response()
-        except Exception:
-            self.message = interaction.message or self.message
+    def _build_interface(self):
+        self.clear_items()
+        if self.state == "menu":
+            self._build_menu()
+        else:
+            self._build_result()
 
-    async def _refresh_view(self, interaction: discord.Interaction):
-        embed = await self.cog.build_fishing_menu_embed(self.user_id, self.guild_id)
-        state = await self.cog.get_fishing_profile(self.user_id, self.guild_id)
-        current_zone = str(state.get("selected_zone", "river_bank") or "river_bank")
-        self.zone_select.options = [
-            discord.SelectOption(label=FISHING_ZONES[key]["name"][:100], value=key, default=key == current_zone)
-            for key in state.get("unlocked_zones", ["river_bank"])
-        ]
+    def _build_menu(self):
+        # Spot Select
+        self.zone_select = discord.ui.Select(placeholder="Выбери спот для рыбалки", row=0)
+        self.zone_select.callback = self._on_zone_select
+        self.add_item(self.zone_select)
+
+        # Cast Button
+        cast_btn = discord.ui.Button(label="Закинуть удочку", style=discord.ButtonStyle.success, emoji="🎣", row=1)
+        cast_btn.callback = self._on_cast
+        self.add_item(cast_btn)
+
+        # Shop Button
+        shop_btn = discord.ui.Button(label="Магазин", style=discord.ButtonStyle.primary, emoji="🛒", row=1)
+        shop_btn.callback = self._on_shop
+        self.add_item(shop_btn)
+
+        # Inventory Button
+        inv_btn = discord.ui.Button(label="Инвентарь", style=discord.ButtonStyle.primary, emoji="📦", row=1)
+        inv_btn.callback = self._on_inventory
+        self.add_item(inv_btn)
+
+        # Refresh
+        refresh_btn = discord.ui.Button(label="Обновить", style=discord.ButtonStyle.secondary, row=2)
+        refresh_btn.callback = self._on_refresh
+        self.add_item(refresh_btn)
+
+    def _build_result(self):
+        # Cast Again
+        again_btn = discord.ui.Button(label="Закинуть снова", style=discord.ButtonStyle.success, emoji="🔄", row=0)
+        again_btn.callback = self._on_cast
+        self.add_item(again_btn)
+
+        # Back to Menu
+        menu_btn = discord.ui.Button(label="В меню", style=discord.ButtonStyle.secondary, emoji="🏠", row=0)
+        menu_btn.callback = self._on_back_to_menu
+        self.add_item(menu_btn)
+
+        # Shop/Inv for convenience
+        shop_btn = discord.ui.Button(label="Магазин", style=discord.ButtonStyle.primary, emoji="🛒", row=1)
+        shop_btn.callback = self._on_shop
+        self.add_item(shop_btn)
+
+        inv_btn = discord.ui.Button(label="Инвентарь", style=discord.ButtonStyle.primary, emoji="📦", row=1)
+        inv_btn.callback = self._on_inventory
+        self.add_item(inv_btn)
+
+    async def _update(self, interaction: discord.Interaction):
+        if self.state == "menu":
+            embed = await self.cog.build_fishing_menu_embed(self.user_id, self.guild_id)
+            profile = await self.cog.get_fishing_profile(self.user_id, self.guild_id)
+            current_zone = str(profile.get("selected_zone", "river_bank") or "river_bank")
+            self.zone_select.options = [
+                discord.SelectOption(label=FISHING_ZONES[k]["name"][:100], value=k, default=k == current_zone)
+                for k in profile.get("unlocked_zones", ["river_bank"])
+            ]
+        else:
+            embed = self.last_result_embed or discord.Embed(title="Ошибка", description="Результат утерян.")
+
         if not await safe_edit_original_response(interaction, embed=embed, view=self):
             return
-        await self._remember_message(interaction)
+        self.message = await interaction.original_response()
 
-    @discord.ui.select(placeholder="Выбери спот перед рыбалкой", row=0, options=[discord.SelectOption(label="Речной берег", value="river_bank", default=True)])
-    async def zone_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+    async def _on_zone_select(self, interaction: discord.Interaction):
         async with self._view_lock:
-            if not await safe_defer(interaction):
-                return
-            await self.cog.select_fishing_zone(self.user_id, self.guild_id, select.values[0])
-            await self._refresh_view(interaction)
+            if not await safe_defer(interaction): return
+            val = interaction.data["values"][0]
+            await self.cog.select_fishing_zone(self.user_id, self.guild_id, val)
+            self._build_interface()
+            await self._update(interaction)
 
-    @discord.ui.button(label="Закинуть удочку", style=discord.ButtonStyle.success, row=1)
-    async def cast(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _on_cast(self, interaction: discord.Interaction):
         async with self._view_lock:
-            if not await safe_defer(interaction):
-                return
-            fishing_state = await self.cog.get_fishing_profile(self.user_id, self.guild_id)
+            if not await safe_defer(interaction): return
+            profile = await self.cog.get_fishing_profile(self.user_id, self.guild_id)
             success, payload = await self.cog.perform_fishing_cast(self.user_id, self.guild_id)
             if not success:
                 if isinstance(payload, discord.Embed):
                     await interaction.followup.send(embed=payload, ephemeral=True)
                 else:
                     await interaction.followup.send(str(payload), ephemeral=True)
-                await self._refresh_view(interaction)
+                self.state = "menu"
+                self._build_interface()
+                await self._update(interaction)
                 return
-            await self.cog._play_cast_animation(interaction, fishing_state)
-            await safe_edit_original_response(interaction, embed=payload, view=None)
-            self.message = interaction.message or self.message
+
+            await self.cog._play_cast_animation(interaction, profile)
+            self.state = "result"
+            self.last_result_embed = payload
+            self._build_interface()
+            await self._update(interaction)
             schedule_message_cleanup(self.message)
 
-    @discord.ui.button(label="Обновить", style=discord.ButtonStyle.secondary, row=1)
-    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._view_lock:
-            if not await safe_defer(interaction):
-                return
-            await self._refresh_view(interaction)
+    async def _on_shop(self, interaction: discord.Interaction):
+        await self.cog.open_legacy_fishshop(interaction)
 
+    async def _on_inventory(self, interaction: discord.Interaction):
+        await self.cog.open_legacy_inventory(interaction)
+
+    async def _on_back_to_menu(self, interaction: discord.Interaction):
+        async with self._view_lock:
+            if not await safe_defer(interaction): return
+            self.state = "menu"
+            self._build_interface()
+            await self._update(interaction)
+
+    async def _on_refresh(self, interaction: discord.Interaction):
+        async with self._view_lock:
+            if not await safe_defer(interaction): return
+            await self._update(interaction)
 
     async def on_timeout(self):
         for child in self.children:
-            if hasattr(child, "disabled"):
-                child.disabled = True
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                pass
+            if hasattr(child, "disabled"): child.disabled = True
+        if self.message:
+            try: await self.message.edit(view=self)
+            except: pass
             schedule_message_cleanup(self.message, delay_seconds=0)
 
 
@@ -1649,7 +1715,7 @@ class FishingCog(commands.Cog, name="Fishing"):
             return
         if not await safe_defer(interaction):
             return
-        view = FishingCastView(self, interaction.user.id, interaction.guild_id)
+        view = FishingV2View(self, interaction.user.id, interaction.guild_id)
         embed = await self.build_fishing_menu_embed(interaction.user.id, interaction.guild_id)
         state = await self.get_fishing_profile(interaction.user.id, interaction.guild_id)
         current_zone = str(state.get("selected_zone", "river_bank") or "river_bank")

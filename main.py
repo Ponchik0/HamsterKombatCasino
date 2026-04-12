@@ -82,6 +82,9 @@ class CasinoBot(commands.Bot):
             "cogs.house",
             "cogs.user",
             "cogs.shop",
+            "cogs.blackmarket",
+            "cogs.dive",
+            "cogs.dig",
             "cogs.inventory",
             "cogs.easter",
         ]
