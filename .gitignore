@@ -38,4 +38,5 @@ logs/
 # Инструменты и кэш
 .pytest_cache/
 .ruff_cache/
+.pydeps/
 node_modules/

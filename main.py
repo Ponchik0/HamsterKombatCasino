@@ -94,7 +94,7 @@ class CasinoBot(commands.Bot):
         if not channel_id:
             if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    "Бот ещё не настроен! Администратор должен выполнить `/setting` и выбрать игровой канал.",
+                    "Бот ещё не настроен! Владелец должен выполнить `/setting` и выбрать игровой чат.",
                     ephemeral=True,
                 )
             return False

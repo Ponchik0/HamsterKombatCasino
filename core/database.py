@@ -41,6 +41,9 @@ class Database:
     SYNC_DISABLED_FEATURES: set[str] = set()
     SYNC_WARNED_MESSAGES: set[str] = set()
     GUILD_SETTINGS_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+    SHOP_ITEMS_CACHE: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+    SHOP_ITEMS_MEMORY: dict[int, list[dict[str, Any]]] = {}
+    _NEXT_SHOP_MEMORY_ID: int = 1
 
     USER_FIELDS: tuple[str, ...] = (
         "user_id",
@@ -470,8 +473,11 @@ class Database:
             "activity_role_id": int(activity_role_id) if activity_role_id else None,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        client = cls.get_client()
-        await asyncio.to_thread(lambda: client.table("guild_settings").upsert(payload, on_conflict="guild_id").execute())
+        try:
+            client = cls.get_client()
+            await asyncio.to_thread(lambda: client.table("guild_settings").upsert(payload, on_conflict="guild_id").execute())
+        except RuntimeError:
+            pass
         normalized = {
             "guild_id": gid,
             "allowed_channel_id": payload["allowed_channel_id"],
@@ -559,14 +565,167 @@ class Database:
             "requester_entry": requester_entry,
         }
 
+    @staticmethod
+    def _normalize_shop_item(row: dict[str, Any]) -> dict[str, Any]:
+        raw_cur = str(row.get("currency") or "money").strip().lower()
+        return {
+            "id": int(row.get("id") or 0),
+            "guild_id": int(row.get("guild_id") or 0),
+            "name": str(row.get("name") or "Роль").strip(),
+            "description": str(row.get("description") or "").strip(),
+            "price": max(1, int(row.get("price") or 1)),
+            "role_id": int(row["role_id"]) if row.get("role_id") else None,
+            "currency": "gems" if raw_cur in {"gems", "gem", "гемы", "гем"} else "money",
+            "item_type": str(row.get("item_type") or ("role" if row.get("role_id") else "custom")),
+            "active": bool(row.get("active", True)),
+        }
+
     @classmethod
     async def get_shop_items(cls, guild_id: int | None = None) -> list[dict[str, Any]]:
+        """Return active custom shop items for a guild using a 60s TTL cache."""
+        gid = int(guild_id or 0)
+        cached = cls.SHOP_ITEMS_CACHE.get(gid)
+        now_mono = time.monotonic()
+        if cached and (now_mono - cached[0]) < _GUILD_SETTINGS_TTL_SECONDS:
+            return [dict(item) for item in cached[1]]
+
         try:
             client = cls.get_client()
-            res = await asyncio.to_thread(lambda: client.table("shop_items").select("*").order("price").execute())
-            return list(res.data or [])
-        except Exception:
+        except RuntimeError:
+            items = [
+                cls._normalize_shop_item(it)
+                for it in cls.SHOP_ITEMS_MEMORY.get(gid, [])
+                if it.get("active", True)
+            ]
+            items.sort(key=lambda item: (item["price"], item["id"]))
+            cls.SHOP_ITEMS_CACHE[gid] = (now_mono, items)
+            return [dict(it) for it in items]
+
+        try:
+            def _fetch():
+                query = client.table("shop_items").select("*")
+                if gid:
+                    query = query.eq("guild_id", gid)
+                return query.order("price").execute()
+
+            res = await asyncio.to_thread(_fetch)
+            items = [
+                cls._normalize_shop_item(row)
+                for row in (res.data or [])
+                if row.get("active", True) is not False
+            ]
+            items.sort(key=lambda item: (item["price"], item["id"]))
+            cls.SHOP_ITEMS_CACHE[gid] = (now_mono, items)
+            return [dict(it) for it in items]
+        except Exception as exc:
+            print(f"get_shop_items error ({gid}): {exc}")
             return []
+
+    @classmethod
+    async def upsert_shop_role_item(
+        cls,
+        guild_id: int,
+        *,
+        role_id: int,
+        name: str,
+        price: int,
+        currency: str = "money",
+        description: str = "",
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Create or update a purchasable Discord role in the guild shop."""
+        gid = int(guild_id)
+        rid = int(role_id)
+        clean_price = max(1, int(price))
+        clean_currency = "gems" if str(currency or "money").strip().lower() in {"gems", "gem", "гемы", "гем"} else "money"
+        clean_name = str(name or "Роль").strip()[:100]
+        clean_desc = str(description or "").strip()[:160]
+
+        payload = {
+            "guild_id": gid,
+            "name": clean_name,
+            "description": clean_desc,
+            "price": clean_price,
+            "role_id": rid,
+            "currency": clean_currency,
+            "item_type": "role",
+            "active": True,
+        }
+
+        try:
+            client = cls.get_client()
+        except RuntimeError:
+            bucket = cls.SHOP_ITEMS_MEMORY.setdefault(gid, [])
+            for idx, entry in enumerate(bucket):
+                if int(entry.get("role_id") or 0) == rid:
+                    updated = cls._normalize_shop_item({"id": entry["id"], **payload})
+                    bucket[idx] = updated
+                    cls.SHOP_ITEMS_CACHE.pop(gid, None)
+                    return dict(updated), None
+            new_id = cls._NEXT_SHOP_MEMORY_ID
+            cls._NEXT_SHOP_MEMORY_ID += 1
+            created = cls._normalize_shop_item({"id": new_id, **payload})
+            bucket.append(created)
+            cls.SHOP_ITEMS_CACHE.pop(gid, None)
+            return dict(created), None
+
+        try:
+            existing = await asyncio.to_thread(
+                lambda: client.table("shop_items")
+                .select("*")
+                .eq("guild_id", gid)
+                .eq("role_id", rid)
+                .limit(1)
+                .execute()
+            )
+            if existing.data:
+                item_id = int(existing.data[0]["id"])
+                res = await asyncio.to_thread(
+                    lambda: client.table("shop_items").update(payload).eq("id", item_id).execute()
+                )
+            else:
+                res = await asyncio.to_thread(lambda: client.table("shop_items").insert(payload).execute())
+
+            cls.SHOP_ITEMS_CACHE.pop(gid, None)
+            row = res.data[0] if res.data else payload
+            return cls._normalize_shop_item(row), None
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "column" in msg or "schema cache" in msg or "could not find" in msg:
+                return None, "В Supabase не хватает новых колонок в таблице `shop_items`. Выполни обновлённый `db/schema.sql` в SQL Editor."
+            print(f"upsert_shop_role_item error ({gid}, {rid}): {exc}")
+            return None, f"Ошибка сохранения роли: {exc}"
+
+    @classmethod
+    async def delete_shop_item(cls, guild_id: int, *, item_id: int | None = None, role_id: int | None = None) -> bool:
+        """Remove a custom role/item from the guild shop by item_id or role_id."""
+        gid = int(guild_id)
+        try:
+            client = cls.get_client()
+        except RuntimeError:
+            bucket = cls.SHOP_ITEMS_MEMORY.get(gid, [])
+            before = len(bucket)
+            cls.SHOP_ITEMS_MEMORY[gid] = [
+                it for it in bucket
+                if not ((item_id is not None and int(it.get("id") or 0) == int(item_id)) or (role_id is not None and int(it.get("role_id") or 0) == int(role_id)))
+            ]
+            cls.SHOP_ITEMS_CACHE.pop(gid, None)
+            return len(cls.SHOP_ITEMS_MEMORY[gid]) < before
+
+        try:
+            def _delete():
+                query = client.table("shop_items").delete().eq("guild_id", gid)
+                if item_id is not None:
+                    query = query.eq("id", int(item_id))
+                elif role_id is not None:
+                    query = query.eq("role_id", int(role_id))
+                return query.execute()
+
+            await asyncio.to_thread(_delete)
+            cls.SHOP_ITEMS_CACHE.pop(gid, None)
+            return True
+        except Exception as exc:
+            print(f"delete_shop_item error ({gid}): {exc}")
+            return False
 
     @classmethod
     async def get_lottery_jackpot(cls) -> int:

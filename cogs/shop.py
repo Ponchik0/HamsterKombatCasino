@@ -43,6 +43,7 @@ AUTOCOLLECT_UNLOCK_PRICE = 250_000
 SHOP_CATEGORIES: list[tuple[str, str, str]] = [
     ("vip", "VIP-статусы", "Постоянные привилегии за гемы"),
     ("exchange", "Обмен валюты", "Конвертация денег в гемы и обратно"),
+    ("roles", "Роли", "Роли сервера, настроенные владельцем"),
     ("titles", "Титулы", "Уникальные префиксы в профиль"),
     ("themes", "Темы профиля", "Цветовые схемы и баннеры"),
     ("houses", "Недвижимость", "Покупка и апгрейд дома"),
@@ -100,12 +101,22 @@ class CurrencyExchangeModal(AmountModal):
 
 
 class UnifiedShopView(BaseView):
-    def __init__(self, user_id: int, guild_id: int, user: dict[str, Any]):
+    def __init__(
+        self,
+        user_id: int,
+        guild_id: int,
+        user: dict[str, Any],
+        *,
+        role_shop_items: list[dict[str, Any]] | None = None,
+        member: discord.Member | None = None,
+    ):
         super().__init__(owner_id=user_id, timeout=240.0, wrong_owner_message="Этот магазин открыт для другого игрока.")
         self.user_id = user_id
         self.guild_id = guild_id
         self.category = "vip"
         self.fishing_subtab = "rods"
+        self.role_shop_items: list[dict[str, Any]] = list(role_shop_items or [])
+        self.member = member
         self._build_controls(user)
 
     def _build_controls(self, user: dict[str, Any]) -> None:
@@ -148,6 +159,30 @@ class UnifiedShopView(BaseView):
             b2 = discord.ui.Button(label=f"💵 Продать гемы (${GEM_TO_MONEY_RATE:,}/шт)", style=discord.ButtonStyle.success, row=1)
             b2.callback = self._on_ex_to_money
             self.add_item(b2)
+
+        elif self.category == "roles":
+            owned_role_ids = {r.id for r in self.member.roles} if isinstance(self.member, discord.Member) else set()
+            opts: list[discord.SelectOption] = []
+            for it in self.role_shop_items:
+                rid = it.get("role_id")
+                if not rid or int(rid) in owned_role_ids:
+                    continue
+                price = int(it["price"])
+                cur = str(it.get("currency") or "money")
+                price_label = f"{price:,} гем." if cur == "gems" else format_money(price)
+                opts.append(
+                    discord.SelectOption(
+                        label=f"{it['name']} — {price_label}"[:100],
+                        value=str(int(rid)),
+                        description=(it.get("description") or "Серверная роль")[:100],
+                    )
+                )
+                if len(opts) >= 25:
+                    break
+            if opts:
+                sel = discord.ui.Select(placeholder="Купить роль сервера...", options=opts, row=1)
+                sel.callback = self._on_buy_role
+                self.add_item(sel)
 
         elif self.category == "titles":
             unlocked = set(get_profile_state(user).get("unlocked_titles") or [])
@@ -346,6 +381,22 @@ class UnifiedShopView(BaseView):
                 f"• Продать гемы: **💎 1** → **${GEM_TO_MONEY_RATE:,}**\n\n"
                 "Нажми кнопку ниже, чтобы указать точное количество."
             )
+        elif self.category == "roles":
+            owned_role_ids = {r.id for r in self.member.roles} if isinstance(self.member, discord.Member) else set()
+            role_items = [it for it in self.role_shop_items if it.get("role_id")]
+            if not role_items:
+                desc = "Владелец ещё не добавил ни одной роли.\nНастройка: `/setting` -> **Магазин ролей**."
+            else:
+                lines = []
+                guild = self.member.guild if isinstance(self.member, discord.Member) else None
+                for it in role_items:
+                    rid = int(it["role_id"])
+                    price_str = f"{int(it['price']):,} гем." if it.get("currency") == "gems" else format_money(it["price"])
+                    tag = "✅ Получено" if rid in owned_role_ids else f"**{price_str}**"
+                    role_label = f"<@&{rid}>" if guild and guild.get_role(rid) else f"**{it['name']}**"
+                    extra = f"\n  *{it['description']}*" if it.get("description") else ""
+                    lines.append(f"• {role_label} — {tag}{extra}")
+                desc = "\n".join(lines)
         elif self.category == "titles":
             unlocked = set(get_profile_state(user).get("unlocked_titles") or [])
             desc = "\n".join(
@@ -432,10 +483,14 @@ class UnifiedShopView(BaseView):
         return make_embed(title=f"Магазин — {cat_label}", description=desc, color="primary", author=actor, footer=footer)
 
     async def refresh_shop(self, interaction: discord.Interaction) -> None:
+        if isinstance(interaction.user, discord.Member):
+            self.member = interaction.user
+        if self.category == "roles" and self.guild_id:
+            self.role_shop_items = await db.get_shop_items(self.guild_id)
         user = await db.get_user(self.user_id, self.guild_id)
         self._build_controls(user)
         embed = self.build_embed(user, interaction.user)
-        if self.message is not None:
+        if interaction.response.is_done() and self.message is not None:
             try:
                 await self.message.edit(embed=embed, view=self)
                 return
@@ -446,9 +501,76 @@ class UnifiedShopView(BaseView):
     async def _on_category_select(self, interaction: discord.Interaction) -> None:
         async with self._view_lock:
             self.category = interaction.data["values"][0]
+            if isinstance(interaction.user, discord.Member):
+                self.member = interaction.user
+            if self.category == "roles" and self.guild_id:
+                self.role_shop_items = await db.get_shop_items(self.guild_id)
             user = await db.get_user(self.user_id, self.guild_id)
             self._build_controls(user)
             await self.update_message(interaction, embed=self.build_embed(user, interaction.user), view=self)
+
+    async def _on_buy_role(self, interaction: discord.Interaction) -> None:
+        async with self._view_lock:
+            if not interaction.guild or not isinstance(interaction.user, discord.Member):
+                await interaction.response.send_message("Покупка ролей доступна только на сервере.", ephemeral=True)
+                return
+
+            try:
+                role_id = int(interaction.data["values"][0])
+            except (KeyError, IndexError, TypeError, ValueError):
+                await interaction.response.send_message("Некорректный выбор роли.", ephemeral=True)
+                return
+
+            self.role_shop_items = await db.get_shop_items(self.guild_id)
+            item = next((it for it in self.role_shop_items if int(it.get("role_id") or 0) == role_id), None)
+            if item is None:
+                await interaction.response.send_message("Эта роль больше не продаётся.", ephemeral=True)
+                return
+
+            role = interaction.guild.get_role(role_id)
+            if role is None:
+                await interaction.response.send_message("Роль не найдена на сервере.", ephemeral=True)
+                return
+            if role in interaction.user.roles:
+                await interaction.response.send_message("У тебя уже есть эта роль.", ephemeral=True)
+                return
+            if interaction.guild.me and (not interaction.guild.me.guild_permissions.manage_roles or role >= interaction.guild.me.top_role):
+                await interaction.response.send_message("Бот не может выдать эту роль (проверь права `Управление ролями` и позицию роли бота).", ephemeral=True)
+                return
+
+            price = int(item["price"])
+            currency = str(item.get("currency") or "money")
+
+            async with get_user_lock(self.user_id):
+                user = await db.get_user(self.user_id, self.guild_id)
+                if currency == "gems":
+                    cur_gems = int(user.get("gems", 0) or 0)
+                    if cur_gems < price:
+                        await interaction.response.send_message(f"Недостаточно гемов. Нужно 💎 {price:,}.", ephemeral=True)
+                        return
+                    user["gems"] = cur_gems - price
+                    update_payload: dict[str, Any] = {"gems": user["gems"]}
+                    rollback_payload: dict[str, Any] = {"gems": cur_gems}
+                else:
+                    wallet = int(user.get("balance", 0) or 0)
+                    if wallet < price:
+                        await interaction.response.send_message(f"Недостаточно средств. Нужно {format_money(price)}.", ephemeral=True)
+                        return
+                    user["balance"] = wallet - price
+                    update_payload = {"balance": user["balance"]}
+                    rollback_payload = {"balance": wallet}
+
+                await db.update_user(self.user_id, self.guild_id, update_payload)
+                try:
+                    await interaction.user.add_roles(role, reason=f"Покупка роли в /shop ({self.user_id})")
+                except Exception:
+                    await db.update_user(self.user_id, self.guild_id, rollback_payload)
+                    await interaction.response.send_message("Не удалось выдать роль в Discord — средства возвращены.", ephemeral=True)
+                    return
+
+            self.member = interaction.user
+            await self.refresh_shop(interaction)
+            await interaction.followup.send(f"Роль {role.mention} успешно куплена и выдана.", ephemeral=True)
 
     def _make_fish_subtab_cb(self, sub: str):
         async def cb(interaction: discord.Interaction) -> None:
@@ -726,7 +848,7 @@ class ShopCog(commands.Cog, name="Shop"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="shop", description="Открыть единый магазин (VIP, дома, рыбалка, сад, мебель)")
+    @app_commands.command(name="shop", description="Открыть единый магазин (VIP, роли, дома, рыбалка, сад, мебель)")
     async def shop(self, interaction: discord.Interaction):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
@@ -734,7 +856,15 @@ class ShopCog(commands.Cog, name="Shop"):
         if not await safe_defer(interaction):
             return
         user = await db.get_user(interaction.user.id, interaction.guild_id)
-        view = UnifiedShopView(interaction.user.id, interaction.guild_id or 0, user)
+        role_shop_items = await db.get_shop_items(interaction.guild_id) if interaction.guild_id else []
+        member = interaction.user if isinstance(interaction.user, discord.Member) else None
+        view = UnifiedShopView(
+            interaction.user.id,
+            interaction.guild_id or 0,
+            user,
+            role_shop_items=role_shop_items,
+            member=member,
+        )
         await safe_edit_original_response(interaction, embed=view.build_embed(user, interaction.user), view=view)
         try:
             view.message = await interaction.original_response()

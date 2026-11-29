@@ -26,10 +26,21 @@ def ensure_runtime_env() -> None:
         raise ValueError(f"Missing required environment variable(s): {joined}")
 
 
-# Admin IDs (Discord user IDs)
-ADMIN_IDS: list[int] = [
-    1297988635743883295,
-]
+# Owner / Admin IDs (Discord user IDs)
+def _parse_owner_ids() -> list[int]:
+    ids: list[int] = [1297988635743883295]
+    raw = os.getenv("BOT_OWNER_IDS", "")
+    for token in raw.replace(";", ",").split(","):
+        cleaned = token.strip()
+        if cleaned.isdigit():
+            uid = int(cleaned)
+            if uid not in ids:
+                ids.append(uid)
+    return ids
+
+
+OWNER_IDS: list[int] = _parse_owner_ids()
+ADMIN_IDS: list[int] = list(OWNER_IDS)
 
 # Muted dark-mode semantic color palette
 COLORS: dict[str, int] = {

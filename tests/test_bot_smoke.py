@@ -18,11 +18,13 @@ from cogs.systems import BlackMarketView, ContractsView
 from cogs.updates import UpdatesView
 from cogs.user import BattlePassView, ServerSettingsView
 from cogs.views import BlackjackGame, BlackjackView
+from core.config import OWNER_IDS
 from core.database import Database
 from economy_events import CRIME_POOL, SLUT_POOL, WORK_POOL
 from inventory_system import get_fish_items
 import main
 from ui.cards import render_blackjack_table, render_profile_card
+from utils import is_bot_owner
 
 
 class _DummyAvatar:
@@ -237,3 +239,70 @@ async def test_fishing_perform_cast_and_sell_roundtrip(monkeypatch):
         if cog is not None:
             cog.world_event_loop.cancel()
         await bot.close()
+
+
+async def test_owner_only_helper_and_role_shop_roundtrip(monkeypatch):
+    monkeypatch.setattr("core.database.supabase", None)
+    monkeypatch.setattr("core.database._init_supabase_client", lambda: None)
+    Database.SHOP_ITEMS_MEMORY.clear()
+    Database.SHOP_ITEMS_CACHE.clear()
+
+    class _DummyUser:
+        def __init__(self, uid: int):
+            self.id = uid
+
+    class _DummyBot:
+        async def is_owner(self, user):
+            return int(user.id) == 999999
+
+    dummy_bot = _DummyBot()
+    assert await is_bot_owner(dummy_bot, _DummyUser(OWNER_IDS[0])) is True  # type: ignore[arg-type]
+    assert await is_bot_owner(dummy_bot, _DummyUser(999999)) is True  # type: ignore[arg-type]
+    assert await is_bot_owner(dummy_bot, _DummyUser(111111)) is False  # type: ignore[arg-type]
+
+    gid = 777001
+    created, err = await Database.upsert_shop_role_item(
+        gid,
+        role_id=555111,
+        name="VIP-Гость",
+        price=75_000,
+        currency="money",
+        description="Доступ к закрытой комнате",
+    )
+    assert err is None and created is not None
+    assert created["role_id"] == 555111 and created["price"] == 75_000 and created["currency"] == "money"
+
+    # Updating the same role_id updates instead of creating duplicate entries
+    updated, err2 = await Database.upsert_shop_role_item(
+        gid,
+        role_id=555111,
+        name="VIP-Гость",
+        price=120,
+        currency="gems",
+        description="Обновлено",
+    )
+    assert err2 is None and updated is not None
+    items = await Database.get_shop_items(gid)
+    assert len(items) == 1
+    assert items[0]["price"] == 120 and items[0]["currency"] == "gems"
+
+    settings_view = ServerSettingsView(OWNER_IDS[0], gid, {"allowed_channel_id": None, "activity_role_id": None}, items)
+    settings_view.tab = "roles"
+    settings_view.selected_role_id = 555111
+    settings_view._build_controls()
+    assert 1 <= len(settings_view.children) <= 25
+    assert "Магазин ролей" in (settings_view.build_embed(None).title or "")
+
+    user = _dummy_user()
+    shop_view = UnifiedShopView(123, gid, user, role_shop_items=items)
+    shop_view.category = "roles"
+    shop_view._build_controls(user)
+    assert 1 <= len(shop_view.children) <= 25
+    embed = shop_view.build_embed(user, _DummyActor())  # type: ignore[arg-type]
+    assert "VIP-Гость" in (embed.description or "")
+
+    assert await Database.delete_shop_item(gid, role_id=555111) is True
+    assert await Database.get_shop_items(gid) == []
+
+    Database.SHOP_ITEMS_MEMORY.clear()
+    Database.SHOP_ITEMS_CACHE.clear()

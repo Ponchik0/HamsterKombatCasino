@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 
-from core.config import BUSINESSES, COLORS, CRYPTO_TYPES, DAILY_QUESTS_POOL, FISH_RARITIES, WEEKLY_QUESTS_POOL, get_rank
+from core.config import ADMIN_IDS, BUSINESSES, COLORS, CRYPTO_TYPES, DAILY_QUESTS_POOL, FISH_RARITIES, OWNER_IDS, WEEKLY_QUESTS_POOL, get_rank
 from core.database import db
 from core.locks import get_user_lock
 from core.modifiers import get_xp_multiplier, parse_iso_datetime
@@ -107,6 +107,21 @@ def auto_casino_role_enabled(user: dict[str, Any]) -> bool:
     return bool(get_user_preferences(user).get("auto_casino_role", True))
 
 
+async def is_bot_owner(bot: Any, user: discord.abc.User | None) -> bool:
+    """Return True strictly for the bot owner (ADMIN_IDS/OWNER_IDS or Discord app owner)."""
+    if user is None:
+        return False
+    uid = int(user.id)
+    if uid in OWNER_IDS or uid in ADMIN_IDS:
+        return True
+    if bot is not None and hasattr(bot, "is_owner"):
+        try:
+            return bool(await bot.is_owner(user))
+        except Exception:
+            return False
+    return False
+
+
 async def get_guild_runtime_settings(guild_id: int | None) -> dict[str, Any]:
     if not guild_id:
         return {"guild_id": 0, "allowed_channel_id": None, "activity_role_id": None}
@@ -163,7 +178,7 @@ async def send_wrong_channel_message(interaction: discord.Interaction) -> None:
     if interaction.guild_id is None:
         msg = "Команды доступны только на Discord-сервере."
     elif not allowed:
-        msg = "Бот ещё не настроен! Администратор должен выполнить `/setting` и выбрать игровой канал."
+        msg = "Бот ещё не настроен! Владелец должен выполнить `/setting` и выбрать игровой чат."
     else:
         msg = f"Команды казино работают только в канале <#{allowed}>."
 

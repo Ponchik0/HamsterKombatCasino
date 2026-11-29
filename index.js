@@ -1,11 +1,14 @@
 "use strict";
 
 const http = require("http");
+const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 
 const ROOT_DIR = __dirname;
+const PY_DEPS_DIR = path.join(ROOT_DIR, ".pydeps");
+const GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py";
 const startedAt = Date.now();
 
 function loadEnv() {
@@ -40,6 +43,50 @@ const state = {
   stopping: false,
 };
 
+function collectSitePackages(baseDir) {
+  const paths = [];
+  if (!fs.existsSync(baseDir)) return paths;
+
+  const unixLib = path.join(baseDir, "lib");
+  if (fs.existsSync(unixLib)) {
+    for (const entry of fs.readdirSync(unixLib, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name.startsWith("python")) {
+        const sp = path.join(unixLib, entry.name, "site-packages");
+        if (fs.existsSync(sp)) paths.push(sp);
+      }
+    }
+  }
+
+  for (const entry of fs.readdirSync(baseDir, { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name.startsWith("Python")) {
+      const sp = path.join(baseDir, entry.name, "site-packages");
+      if (fs.existsSync(sp)) paths.push(sp);
+    }
+  }
+
+  const winLib = path.join(baseDir, "Lib", "site-packages");
+  if (fs.existsSync(winLib)) paths.push(winLib);
+  return paths;
+}
+
+function buildPythonEnv() {
+  const env = { ...process.env };
+  delete env.PYTHONNOUSERSITE;
+  env.PYTHONUSERBASE = PY_DEPS_DIR;
+  env.PIP_DISABLE_PIP_VERSION_CHECK = "1";
+
+  const extraSite = collectSitePackages(PY_DEPS_DIR);
+  const existingPyPath = (env.PYTHONPATH || "").split(path.delimiter).filter(Boolean);
+  const mergedPyPath = [...new Set([...extraSite, ...existingPyPath])];
+  if (mergedPyPath.length > 0) {
+    env.PYTHONPATH = mergedPyPath.join(path.delimiter);
+  }
+
+  const binDir = path.join(PY_DEPS_DIR, process.platform === "win32" ? "Scripts" : "bin");
+  env.PATH = [binDir, env.PATH || ""].filter(Boolean).join(path.delimiter);
+  return env;
+}
+
 function findPython() {
   const candidates = [
     process.env.PYTHON_BIN,
@@ -56,7 +103,9 @@ function findPython() {
   for (const bin of candidates) {
     try {
       const res = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 4000 });
-      if (res.status === 0) return bin;
+      if (res.status === 0) {
+        return { bin, version: (res.stdout || res.stderr || "").trim() };
+      }
     } catch {
       // probe next binary
     }
@@ -64,27 +113,168 @@ function findPython() {
   return null;
 }
 
-function startBot() {
-  const pythonBin = findPython();
-  if (!pythonBin) {
+function isVirtualEnv(pythonBin) {
+  const res = spawnSync(pythonBin, ["-c", "import sys; raise SystemExit(0 if sys.prefix != sys.base_prefix else 1)"], {
+    cwd: ROOT_DIR,
+    timeout: 4000,
+  });
+  return res.status === 0;
+}
+
+function hasAllDependencies(pythonBin) {
+  const res = spawnSync(pythonBin, ["-c", "import discord, dotenv, PIL, aiohttp, supabase"], {
+    cwd: ROOT_DIR,
+    env: buildPythonEnv(),
+    timeout: 10000,
+  });
+  return res.status === 0;
+}
+
+function hasPip(pythonBin) {
+  const res = spawnSync(pythonBin, ["-m", "pip", "--version"], {
+    cwd: ROOT_DIR,
+    env: buildPythonEnv(),
+    stdio: "ignore",
+    timeout: 6000,
+  });
+  return res.status === 0;
+}
+
+function runCommandAsync(bin, args, env, timeoutMs = 180000) {
+  return new Promise((resolve) => {
+    const proc = spawn(bin, args, {
+      cwd: ROOT_DIR,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderrText = "";
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // ignore kill errors
+      }
+    }, timeoutMs);
+
+    proc.stdout.on("data", (d) => process.stdout.write(d));
+    proc.stderr.on("data", (d) => {
+      stderrText += d.toString("utf8");
+      process.stderr.write(d);
+    });
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ status: 1, stderr: String(err) });
+    });
+    proc.on("exit", (code) => {
+      clearTimeout(timer);
+      resolve({ status: code ?? 1, stderr: stderrText });
+    });
+  });
+}
+
+function downloadFile(url, destPath, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 5) {
+      reject(new Error("Too many redirects while downloading get-pip.py"));
+      return;
+    }
+    const req = https.get(url, { timeout: 20000 }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, url).toString();
+        downloadFile(nextUrl, destPath, redirects + 1).then(resolve, reject);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        reject(new Error(`HTTP ${res.statusCode} while downloading ${url}`));
+        return;
+      }
+      const out = fs.createWriteStream(destPath);
+      res.pipe(out);
+      out.on("finish", () => out.close(() => resolve()));
+      out.on("error", (err) => {
+        fs.unlink(destPath, () => reject(err));
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("Download timeout")));
+    req.on("error", reject);
+  });
+}
+
+async function runWithUserFlagFallback(pythonBin, scriptArgs, inVenv) {
+  const env = buildPythonEnv();
+  if (inVenv) {
+    return runCommandAsync(pythonBin, scriptArgs, env);
+  }
+  const withBreak = await runCommandAsync(pythonBin, [...scriptArgs, "--user", "--break-system-packages"], env);
+  if (withBreak.status === 0) return withBreak;
+  if (withBreak.stderr.includes("no such option: --break-system-packages")) {
+    return runCommandAsync(pythonBin, [...scriptArgs, "--user"], env);
+  }
+  return withBreak;
+}
+
+async function ensurePipAndInstall(pythonBin) {
+  fs.mkdirSync(PY_DEPS_DIR, { recursive: true });
+  const inVenv = isVirtualEnv(pythonBin);
+
+  if (!hasPip(pythonBin)) {
+    console.log("[BOOT] Модуль pip не найден — пробуем ensurepip...");
+    const ensureRes = await runCommandAsync(
+      pythonBin,
+      inVenv ? ["-m", "ensurepip", "--default-pip"] : ["-m", "ensurepip", "--user", "--default-pip"],
+      buildPythonEnv(),
+      60000
+    );
+    if (ensureRes.status !== 0 && !hasPip(pythonBin)) {
+      console.log("[BOOT] Загружаем get-pip.py для локальной установки в .pydeps...");
+      const getPipPath = path.join(PY_DEPS_DIR, "get-pip.py");
+      try {
+        await downloadFile(GET_PIP_URL, getPipPath);
+        const gpRes = await runWithUserFlagFallback(pythonBin, [getPipPath, "--no-warn-script-location"], inVenv);
+        if (gpRes.status !== 0 && !hasPip(pythonBin)) {
+          return { ok: false, reason: "Не удалось установить pip через get-pip.py." };
+        }
+      } catch (err) {
+        return { ok: false, reason: `Не удалось скачать get-pip.py: ${err.message}` };
+      } finally {
+        fs.rmSync(getPipPath, { force: true });
+      }
+    }
+  }
+
+  console.log("[BOOT] Установка Python-зависимостей из requirements.txt...");
+  const installRes = await runWithUserFlagFallback(
+    pythonBin,
+    ["-m", "pip", "install", "--no-cache-dir", "--prefer-binary", "--no-warn-script-location", "-r", "requirements.txt"],
+    inVenv
+  );
+  if (installRes.status !== 0) {
+    return { ok: false, reason: "Ошибка установки зависимостей из requirements.txt." };
+  }
+  return { ok: true };
+}
+
+async function startBot() {
+  const found = findPython();
+  if (!found) {
     state.status = "python_missing";
     state.lastError = "Python 3 не найден. Переключите Egg на Python 3.11+ (main.py) или используйте Dockerfile.";
     console.error("[ERROR]", state.lastError);
     return;
   }
-  state.pythonBin = pythonBin;
 
-  const dep = spawnSync(pythonBin, ["-c", "import discord, dotenv"], { cwd: ROOT_DIR, timeout: 8000 });
-  if (dep.status !== 0) {
-    console.log("[BOOT] Установка Python-зависимостей...");
-    const pip = spawnSync(pythonBin, ["-m", "pip", "install", "--no-cache-dir", "-r", "requirements.txt"], {
-      cwd: ROOT_DIR,
-      stdio: "inherit",
-      timeout: 180000,
-    });
-    if (pip.status !== 0) {
+  const { bin: pythonBin, version: pythonVer } = found;
+  state.pythonBin = pythonBin;
+  console.log(`[BOOT] Python: ${pythonBin} (${pythonVer})`);
+
+  if (!hasAllDependencies(pythonBin)) {
+    state.status = "installing_deps";
+    const prep = await ensurePipAndInstall(pythonBin);
+    if (!prep.ok || !hasAllDependencies(pythonBin)) {
       state.status = "deps_error";
-      state.lastError = "Ошибка установки зависимостей из requirements.txt.";
+      state.lastError = prep.reason || "Зависимости Python не найдены после установки. Рекомендуется переключить Egg на Python 3.11+.";
       console.error("[ERROR]", state.lastError);
       return;
     }
@@ -102,7 +292,7 @@ function startBot() {
     state.status = "running";
     const child = spawn(pythonBin, ["-u", "main.py"], {
       cwd: ROOT_DIR,
-      env: process.env,
+      env: buildPythonEnv(),
       stdio: ["ignore", "pipe", "pipe"],
     });
     state.child = child;
@@ -136,8 +326,9 @@ function createServer() {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(
         JSON.stringify({
-          ok: state.status === "running" || state.status === "starting",
+          ok: state.status === "running" || state.status === "starting" || state.status === "installing_deps",
           botStatus: state.status,
+          pythonBin: state.pythonBin,
           pid: state.pid,
           restarts: state.restarts,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -158,7 +349,11 @@ if (require.main === module) {
   });
 
   if (process.env.DISABLE_PYTHON_SPAWN !== "1") {
-    startBot();
+    startBot().catch((err) => {
+      state.status = "crashed";
+      state.lastError = String(err);
+      console.error("[ERROR]", err);
+    });
   }
 
   const stop = () => {
@@ -171,4 +366,4 @@ if (require.main === module) {
   process.on("SIGTERM", stop);
 }
 
-module.exports = { createServer, findPython };
+module.exports = { buildPythonEnv, collectSitePackages, createServer, findPython };

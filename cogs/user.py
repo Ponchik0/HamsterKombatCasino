@@ -9,7 +9,6 @@ from discord.ext import commands, tasks
 
 from cogs.bank import deposit_snapshot
 from cogs.fishing_world import describe_world_lines, get_world_state
-from config import ADMIN_IDS
 from core.cooldowns import check_command_cooldown, check_cooldown, format_duration_short, get_fishing_cooldown_seconds
 from core.house_data import get_owned_house, house_state
 from core.locks import get_user_lock
@@ -31,6 +30,7 @@ from ui.theme import format_deadline_ts, format_money, format_vip_badge, make_em
 from utils import (
     check_channel,
     get_user_preferences,
+    is_bot_owner,
     normalize_businesses,
     notification_type_enabled,
     safe_defer,
@@ -228,54 +228,268 @@ class UserPreferencesView(BaseView):
         return cb
 
 
-class ServerSettingsView(BaseView):
-    """Native ChannelSelect + RoleSelect guild configuration UI."""
+class RoleShopPriceModal(discord.ui.Modal, title="Настройка роли в магазине"):
+    price_input = discord.ui.TextInput(
+        label="Цена роли",
+        placeholder="Например: 50000",
+        required=True,
+        max_length=15,
+    )
+    currency_input = discord.ui.TextInput(
+        label="Валюта: money ($) или gems (гемы)",
+        placeholder="money или gems",
+        required=True,
+        max_length=10,
+    )
+    description_input = discord.ui.TextInput(
+        label="Описание в магазине (необязательно)",
+        placeholder="Краткое описание бонуса или смысла роли",
+        required=False,
+        max_length=120,
+    )
 
-    def __init__(self, admin_id: int, guild_id: int, settings: dict[str, Any]):
-        super().__init__(owner_id=admin_id, timeout=180.0, wrong_owner_message="Настройки сервера может менять только администратор, открывший меню.")
+    def __init__(self, parent_view: "ServerSettingsView", role: discord.Role, existing_item: dict[str, Any] | None = None):
+        super().__init__()
+        self.parent_view = parent_view
+        self.role = role
+        self.price_input.default = str(existing_item["price"]) if existing_item else "50000"
+        self.currency_input.default = str(existing_item.get("currency", "money")) if existing_item else "money"
+        if existing_item and existing_item.get("description"):
+            self.description_input.default = str(existing_item["description"])[:120]
+
+    @staticmethod
+    def _parse_currency(raw: str) -> str | None:
+        cleaned = str(raw or "").strip().lower()
+        if cleaned in {"money", "$", "cash", "деньги", "м", "usd"}:
+            return "money"
+        if cleaned in {"gems", "gem", "гемы", "гем", "г"}:
+            return "gems"
+        return None
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_price = str(self.price_input.value or "").strip().replace(",", "").replace(" ", "")
+        if not raw_price.isdigit() or int(raw_price) <= 0:
+            await interaction.response.send_message("Цена должна быть положительным целым числом.", ephemeral=True)
+            return
+        currency = self._parse_currency(self.currency_input.value)
+        if currency is None:
+            await interaction.response.send_message("Укажи валюту `money` (деньги) или `gems` (гемы).", ephemeral=True)
+            return
+
+        desc = str(self.description_input.value or "").strip()
+        price = int(raw_price)
+        saved, err = await db.upsert_shop_role_item(
+            self.parent_view.guild_id,
+            role_id=self.role.id,
+            name=self.role.name,
+            price=price,
+            currency=currency,
+            description=desc,
+        )
+        if err or saved is None:
+            await interaction.response.send_message(err or "Не удалось сохранить роль.", ephemeral=True)
+            return
+
+        self.parent_view.shop_items = await db.get_shop_items(self.parent_view.guild_id)
+        self.parent_view.selected_role_id = self.role.id
+        self.parent_view._build_controls()
+        if self.parent_view.message is not None:
+            try:
+                await self.parent_view.message.edit(embed=self.parent_view.build_embed(interaction.guild), view=self.parent_view)
+            except Exception:
+                pass
+        price_str = f"{price:,} гем." if currency == "gems" else format_money(price)
+        await interaction.response.send_message(f"Роль {self.role.mention} добавлена в `/shop` за **{price_str}**.", ephemeral=True)
+
+
+class ServerSettingsView(BaseView):
+    """Owner-only guild channel & custom role shop configuration UI."""
+
+    def __init__(
+        self,
+        owner_id: int,
+        guild_id: int,
+        settings: dict[str, Any],
+        shop_items: list[dict[str, Any]] | None = None,
+        *,
+        bot: commands.Bot | None = None,
+    ):
+        super().__init__(owner_id=owner_id, timeout=240.0, wrong_owner_message="Настройки может менять только владелец бота.")
+        self.bot = bot
         self.guild_id = guild_id
         self.settings = settings
+        self.shop_items: list[dict[str, Any]] = list(shop_items or [])
+        self.tab = "general"
+        self.selected_role_id: int | None = None
         self._build_controls()
+
+    def _find_shop_item(self, role_id: int | None) -> dict[str, Any] | None:
+        if role_id is None:
+            return None
+        for item in self.shop_items:
+            if int(item.get("role_id") or 0) == int(role_id):
+                return item
+        return None
 
     def _build_controls(self) -> None:
         self.clear_items()
-        ch_sel = discord.ui.ChannelSelect(
-            placeholder="Выбери игровой канал для команд казино...",
-            channel_types=[discord.ChannelType.text],
-            min_values=1,
-            max_values=1,
-            row=0,
-        )
-        ch_sel.callback = self._on_channel_select
-        self.add_item(ch_sel)
 
-        role_sel = discord.ui.RoleSelect(
-            placeholder="Выбери роль активности (необязательно)...",
-            min_values=0,
+        for tab_id, label in (("general", "Чат и активность"), ("roles", "Магазин ролей")):
+            btn = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary if self.tab == tab_id else discord.ButtonStyle.secondary,
+                row=0,
+            )
+            btn.callback = self._make_tab_cb(tab_id)
+            self.add_item(btn)
+
+        if self.tab == "general":
+            ch_sel = discord.ui.ChannelSelect(
+                placeholder="Выбрать игровой чат для команд...",
+                channel_types=[discord.ChannelType.text],
+                min_values=1,
+                max_values=1,
+                row=1,
+            )
+            ch_sel.callback = self._on_channel_select
+            self.add_item(ch_sel)
+
+            role_sel = discord.ui.RoleSelect(
+                placeholder="Выбрать роль активности (необязательно)...",
+                min_values=1,
+                max_values=1,
+                row=2,
+            )
+            role_sel.callback = self._on_role_select
+            self.add_item(role_sel)
+
+            clear_ch_btn = discord.ui.Button(
+                label="Сбросить чат",
+                style=discord.ButtonStyle.secondary,
+                disabled=not bool(self.settings.get("allowed_channel_id")),
+                row=3,
+            )
+            clear_ch_btn.callback = self._on_clear_channel
+            self.add_item(clear_ch_btn)
+
+            clear_role_btn = discord.ui.Button(
+                label="Сбросить роль активности",
+                style=discord.ButtonStyle.secondary,
+                disabled=not bool(self.settings.get("activity_role_id")),
+                row=3,
+            )
+            clear_role_btn.callback = self._on_clear_role
+            self.add_item(clear_role_btn)
+            return
+
+        role_picker = discord.ui.RoleSelect(
+            placeholder="Выбрать любую роль сервера для магазина...",
+            min_values=1,
             max_values=1,
             row=1,
         )
-        role_sel.callback = self._on_role_select
-        self.add_item(role_sel)
+        role_picker.callback = self._on_pick_shop_role
+        self.add_item(role_picker)
 
-        clear_role_btn = discord.ui.Button(label="🧹 Сбросить роль активности", style=discord.ButtonStyle.secondary, row=2)
-        clear_role_btn.callback = self._on_clear_role
-        self.add_item(clear_role_btn)
+        role_items = [it for it in self.shop_items if it.get("role_id")]
+        if role_items:
+            opts = [
+                discord.SelectOption(
+                    label=f"{it['name']} — {it['price']:,} {'гем.' if it.get('currency') == 'gems' else '$'}"[:100],
+                    value=str(it["role_id"]),
+                    description=(it.get("description") or "Нажми, чтобы изменить цену или удалить")[:100],
+                    default=(self.selected_role_id is not None and int(it["role_id"]) == int(self.selected_role_id)),
+                )
+                for it in role_items[:25]
+            ]
+            existing_sel = discord.ui.Select(placeholder="Выбрать добавленную роль...", options=opts, row=2)
+            existing_sel.callback = self._on_pick_existing_shop_role
+            self.add_item(existing_sel)
+
+        existing = self._find_shop_item(self.selected_role_id)
+        edit_btn = discord.ui.Button(
+            label="Изменить цену" if existing else "Добавить в магазин",
+            style=discord.ButtonStyle.success if existing else discord.ButtonStyle.primary,
+            disabled=(self.selected_role_id is None),
+            row=3,
+        )
+        edit_btn.callback = self._on_configure_shop_role
+        self.add_item(edit_btn)
+
+        del_btn = discord.ui.Button(
+            label="Удалить из магазина",
+            style=discord.ButtonStyle.danger,
+            disabled=(existing is None),
+            row=3,
+        )
+        del_btn.callback = self._on_delete_shop_role
+        self.add_item(del_btn)
 
     def build_embed(self, guild: discord.Guild | None) -> discord.Embed:
-        ch_id = self.settings.get("allowed_channel_id")
-        role_id = self.settings.get("activity_role_id")
-        ch_text = f"<#{ch_id}>" if ch_id else "❌ Не выбран (бот заблокирован до настройки)"
-        role_text = f"<@&{role_id}>" if role_id else "Не назначена"
-        return make_embed(
-            title=f"🛠️ Настройки сервера — {guild.name if guild else self.guild_id}",
-            description=(
-                f"**Игровой канал:** {ch_text}\n"
-                f"**Роль активности:** {role_text}\n\n"
-                "Используй выпадающие списки ниже — выбор сохраняется мгновенно."
-            ),
+        guild_name = guild.name if guild else str(self.guild_id)
+        role_items = [it for it in self.shop_items if it.get("role_id")]
+
+        if self.tab == "general":
+            ch_id = self.settings.get("allowed_channel_id")
+            role_id = self.settings.get("activity_role_id")
+            ch_text = f"<#{ch_id}>" if ch_id else "Не выбран (команды заблокированы до выбора чата)"
+            role_text = f"<@&{role_id}>" if role_id else "Не назначена"
+            embed = make_embed(
+                title=f"Настройки владельца — {guild_name}",
+                description="Управление игровым чатом, ролью активности и кастомным магазином ролей.",
+                color="primary",
+                footer="Только для владельца бота",
+            )
+            embed.add_field(name="Игровой чат", value=ch_text, inline=True)
+            embed.add_field(name="Роль активности", value=role_text, inline=True)
+            embed.add_field(name="Ролей в /shop", value=f"**{len(role_items)}** шт.", inline=True)
+            return embed
+
+        lines: list[str] = []
+        for it in role_items[:20]:
+            rid = int(it["role_id"])
+            price_str = f"{int(it['price']):,} гем." if it.get("currency") == "gems" else format_money(it["price"])
+            role_ref = f"<@&{rid}>" if guild and guild.get_role(rid) else f"`{it['name']}` (`{rid}`)"
+            extra = f" — {it['description']}" if it.get("description") else ""
+            lines.append(f"• {role_ref} — **{price_str}**{extra}")
+        if len(role_items) > 20:
+            lines.append(f"...и ещё {len(role_items) - 20}")
+
+        selected_note = "Выбери роль в списке ниже, чтобы добавить её в `/shop` или изменить цену."
+        if self.selected_role_id is not None:
+            role_obj = guild.get_role(self.selected_role_id) if guild else None
+            existing = self._find_shop_item(self.selected_role_id)
+            role_label = role_obj.mention if role_obj else f"`{self.selected_role_id}`"
+            warn = ""
+            if guild and role_obj:
+                if role_obj.is_default() or role_obj.managed:
+                    warn = "\n⚠️ Нельзя продавать `@everyone` или системную роль интеграции."
+                elif guild.me and (not guild.me.guild_permissions.manage_roles or role_obj >= guild.me.top_role):
+                    warn = "\n⚠️ Роль бота ниже выбранной роли или нет права `Управление ролями` — выдача при покупке не сработает."
+            if existing:
+                cur_price = f"{int(existing['price']):,} гем." if existing.get("currency") == "gems" else format_money(existing["price"])
+                selected_note = f"Выбрана: {role_label} • В магазине за **{cur_price}**{warn}"
+            else:
+                selected_note = f"Выбрана: {role_label} • Ещё не в магазине{warn}"
+
+        embed = make_embed(
+            title=f"Магазин ролей — {guild_name}",
+            description="\n".join(lines) if lines else "В магазине ролей пока пусто.",
             color="primary",
+            footer="Роли покупаются игроками в /shop -> Роли",
         )
+        embed.add_field(name="Выбранная роль", value=selected_note, inline=False)
+        return embed
+
+    def _make_tab_cb(self, tab_id: str):
+        async def cb(interaction: discord.Interaction) -> None:
+            async with self._view_lock:
+                self.tab = tab_id
+                if tab_id == "roles":
+                    self.shop_items = await db.get_shop_items(self.guild_id)
+                self._build_controls()
+                await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
+        return cb
 
     async def _on_channel_select(self, interaction: discord.Interaction) -> None:
         async with self._view_lock:
@@ -285,6 +499,17 @@ class ServerSettingsView(BaseView):
                 allowed_channel_id=int(ch),
                 activity_role_id=self.settings.get("activity_role_id"),
             )
+            self._build_controls()
+            await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
+
+    async def _on_clear_channel(self, interaction: discord.Interaction) -> None:
+        async with self._view_lock:
+            self.settings = await db.upsert_guild_settings(
+                self.guild_id,
+                allowed_channel_id=None,
+                activity_role_id=self.settings.get("activity_role_id"),
+            )
+            self._build_controls()
             await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
 
     async def _on_role_select(self, interaction: discord.Interaction) -> None:
@@ -296,6 +521,7 @@ class ServerSettingsView(BaseView):
                 allowed_channel_id=self.settings.get("allowed_channel_id"),
                 activity_role_id=role_id,
             )
+            self._build_controls()
             await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
 
     async def _on_clear_role(self, interaction: discord.Interaction) -> None:
@@ -305,7 +531,51 @@ class ServerSettingsView(BaseView):
                 allowed_channel_id=self.settings.get("allowed_channel_id"),
                 activity_role_id=None,
             )
+            self._build_controls()
             await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
+
+    async def _on_pick_shop_role(self, interaction: discord.Interaction) -> None:
+        async with self._view_lock:
+            vals = interaction.data.get("values") or []
+            self.selected_role_id = int(vals[0]) if vals else None
+            self._build_controls()
+            await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
+
+    async def _on_pick_existing_shop_role(self, interaction: discord.Interaction) -> None:
+        async with self._view_lock:
+            vals = interaction.data.get("values") or []
+            self.selected_role_id = int(vals[0]) if vals else None
+            self._build_controls()
+            await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
+
+    async def _on_configure_shop_role(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or self.selected_role_id is None:
+            await interaction.response.send_message("Сначала выбери роль.", ephemeral=True)
+            return
+        role = interaction.guild.get_role(self.selected_role_id)
+        if role is None:
+            await interaction.response.send_message("Выбранная роль больше не найдена на сервере.", ephemeral=True)
+            return
+        if role.is_default() or role.managed:
+            await interaction.response.send_message("Нельзя добавить `@everyone` или управляемую роль интеграции.", ephemeral=True)
+            return
+        existing = self._find_shop_item(role.id)
+        await interaction.response.send_modal(RoleShopPriceModal(self, role, existing))
+
+    async def _on_delete_shop_role(self, interaction: discord.Interaction) -> None:
+        async with self._view_lock:
+            if self.selected_role_id is None:
+                await interaction.response.send_message("Роль не выбрана.", ephemeral=True)
+                return
+            ok = await db.delete_shop_item(self.guild_id, role_id=self.selected_role_id)
+            if ok:
+                self.shop_items = await db.get_shop_items(self.guild_id)
+            self._build_controls()
+            await self.update_message(interaction, embed=self.build_embed(interaction.guild), view=self)
+            await interaction.followup.send(
+                "Роль убрана из магазина `/shop`." if ok else "Не удалось удалить роль из базы.",
+                ephemeral=True,
+            )
 
 
 class UserCog(commands.Cog, name="User"):
@@ -451,13 +721,10 @@ class UserCog(commands.Cog, name="User"):
         )
         await safe_edit_original_response(interaction, embed=embed)
 
-    @app_commands.command(name="setting", description="Настроить игровой канал и роль активности для сервера")
+    @app_commands.command(name="setting", description="Настройки владельца: игровой чат, роль активности и магазин ролей")
     async def setting(self, interaction: discord.Interaction):
-        is_admin = interaction.user.id in ADMIN_IDS or (
-            interaction.guild is not None and interaction.user.guild_permissions.administrator
-        )
-        if not is_admin:
-            await interaction.response.send_message("Менять настройки сервера может только администратор.", ephemeral=True)
+        if not await is_bot_owner(self.bot, interaction.user):
+            await interaction.response.send_message("Менять настройки бота может только владелец.", ephemeral=True)
             return
         if not interaction.guild_id:
             await interaction.response.send_message("Команда работает только на сервере.", ephemeral=True)
@@ -466,8 +733,13 @@ class UserCog(commands.Cog, name="User"):
             return
 
         settings = await db.get_guild_settings(interaction.guild_id)
-        view = ServerSettingsView(interaction.user.id, interaction.guild_id, settings)
-        await safe_edit_original_response(interaction, embed=view.build_embed(interaction.guild), view=view)
+        shop_items = await db.get_shop_items(interaction.guild_id)
+        view = ServerSettingsView(interaction.user.id, interaction.guild_id, settings, shop_items, bot=self.bot)
+        if await safe_edit_original_response(interaction, embed=view.build_embed(interaction.guild), view=view):
+            try:
+                view.message = await interaction.original_response()
+            except Exception:
+                pass
 
 
 async def setup(bot: commands.Bot):
