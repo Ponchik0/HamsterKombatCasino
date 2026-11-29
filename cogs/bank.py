@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -9,681 +8,398 @@ from discord import app_commands
 from discord.ext import commands
 
 from config import COLORS
-from database import db, get_user_lock
+from core.locks import acquire_two_user_locks, get_user_lock
+from core.modifiers import parse_iso_datetime
+from database import Database, db
+from ui.components import AmountModal, BaseView
+from ui.theme import format_deadline_ts, format_money, make_embed
 from utils import (
     check_channel,
-    format_discord_deadline,
+    check_quest_progress_unlocked,
     safe_defer,
     safe_edit_original_response,
-    schedule_message_cleanup,
     send_wrong_channel_message,
 )
 
-DEPOSIT_TERMS: dict[str, dict[str, Any]] = {
-    "1d": {"days": 1, "rate": 0.02, "label": "1 день"},
-    "3d": {"days": 3, "rate": 0.07, "label": "3 дня"},
-    "7d": {"days": 7, "rate": 0.20, "label": "7 дней"},
-}
-EARLY_WITHDRAW_PENALTY = 0.10
-
-def add_bank_entry(user: dict[str, Any], type: str, amount: int, description: str):
-    history = user.get("bank_history")
-    if not isinstance(history, list):
-        history = []
-        user["bank_history"] = history
-    
-    history.insert(0, {
-        "type": type,
-        "amount": amount,
-        "description": description,
-        "timestamp": datetime.now(timezone.utc).isoformat()
-    })
-    
-    # Keep last 15 entries
-    user["bank_history"] = history[:15]
+DEPOSIT_HOURS = 24
+DEPOSIT_INTEREST_RATE = 0.15
 
 
-def format_money(value: int | float) -> str:
-    return f"${int(value):,}"
+def deposit_snapshot(user: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+    """Compute current deposit status and matured payout snapshot."""
+    current = now or datetime.now(timezone.utc)
+    principal = max(0, int(user.get("deposit", 0) or 0))
+    end_dt = parse_iso_datetime(user.get("deposit_end"))
+    if principal <= 0 or end_dt is None:
+        return {"active": False, "ready": False, "principal": 0, "interest": 0, "payout": 0, "end_at": None}
 
-
-def parse_utc(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def deposit_snapshot(user: dict[str, Any]) -> dict[str, Any]:
-    amount = max(0, int(user.get("deposit_amount", 0) or 0))
-    rate = max(0.0, float(user.get("deposit_rate", 0) or 0))
-    days = max(0, int(user.get("deposit_days", 0) or 0))
-    start_at = parse_utc(user.get("deposit_start"))
-    active = amount > 0 and start_at is not None and days > 0
-
-    if not active:
-        return {
-            "active": False,
-            "amount": 0,
-            "rate": 0.0,
-            "days": 0,
-            "start_at": None,
-            "matures_at": None,
-            "matured": False,
-            "normal_payout": 0,
-            "normal_profit": 0,
-            "early_penalty": 0,
-            "early_payout": 0,
-        }
-
-    matures_at = start_at + timedelta(days=days)
-    matured = datetime.now(timezone.utc) >= matures_at
-    normal_profit = int(round(amount * rate))
-    normal_payout = amount + normal_profit
-    early_penalty = int(round(amount * EARLY_WITHDRAW_PENALTY))
-    early_payout = max(0, amount - early_penalty)
+    interest = max(1, int(round(principal * DEPOSIT_INTEREST_RATE)))
+    ready = current >= end_dt
     return {
         "active": True,
-        "amount": amount,
-        "rate": rate,
-        "days": days,
-        "start_at": start_at,
-        "matures_at": matures_at,
-        "matured": matured,
-        "normal_payout": normal_payout,
-        "normal_profit": normal_profit,
-        "early_penalty": early_penalty,
-        "early_payout": early_payout,
+        "ready": ready,
+        "principal": principal,
+        "interest": interest,
+        "payout": principal + interest,
+        "end_at": end_dt,
     }
 
 
-async def remember_interaction_message(
-    interaction: discord.Interaction,
-    current: discord.Message | None = None,
-) -> discord.Message | None:
-    try:
-        return await interaction.original_response()
-    except Exception:
-        return interaction.message or current
-
-
-def build_bank_embed(
-    user: dict[str, Any],
-    *,
-    member: discord.Member | discord.User | None = None,
-    read_only: bool = False,
-) -> discord.Embed:
-    snapshot = deposit_snapshot(user)
-    title = "Банк"
-    if member is not None and read_only:
-        title = f"Банк • {member.display_name}"
-
-    embed = discord.Embed(
-        title=title,
-        description=(
-            f"**Наличные:** {format_money(user.get('balance', 0))}\n"
-            f"**Банковский счёт:** {format_money(user.get('bank', 0))}"
-        ),
-        color=COLORS["info"],
-        timestamp=datetime.now(timezone.utc),
+def _settle_matured_deposit_unlocked(user: dict[str, Any], now: datetime) -> int:
+    snap = deposit_snapshot(user, now)
+    if not snap["active"] or not snap["ready"]:
+        return 0
+    payout = snap["payout"]
+    user["bank"] = int(user.get("bank", 0) or 0) + payout
+    user["deposit"] = 0
+    user["deposit_end"] = None
+    user["total_earned"] = int(user.get("total_earned", 0) or 0) + snap["interest"]
+    Database.append_bank_history(
+        user,
+        "deposit_matured",
+        payout,
+        f"Вклад +15% закрыт (+{format_money(snap['interest'])} прибыли)",
+        now=now,
     )
-    if member is not None:
-        embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
-
-    if not snapshot["active"]:
-        deposit_text = (
-            "**Активный депозит:** нет\n"
-            "**Ставки:** 1 день = 2% • 3 дня = 7% • 7 дней = 20%\n"
-            f"**Штраф за моментальный вывод:** {int(EARLY_WITHDRAW_PENALTY * 100)}% от суммы"
-        )
-    else:
-        status = "Созрел" if snapshot["matured"] else format_discord_deadline(snapshot["matures_at"])
-        deposit_text = (
-            f"**Сумма:** {format_money(snapshot['amount'])}\n"
-            f"**Процент:** {snapshot['rate'] * 100:.0f}%\n"
-            f"**Срок:** {snapshot['days']} дн.\n"
-            f"**До завершения:** {status}\n"
-            f"**Штраф за моментальный вывод:** -{format_money(snapshot['early_penalty'])}\n"
-            f"**К выплате при завершении:** {format_money(snapshot['normal_payout'])}"
-        )
-
-    embed.add_field(name="Депозит", value=deposit_text, inline=False)
-    if read_only:
-        embed.set_footer(text="Чужой банковский счёт доступен только для просмотра.")
-    else:
-        embed.set_footer(text="Депозит открывается с банковского счёта.")
-    return embed
+    check_quest_progress_unlocked(user, "earn", snap["interest"], now=now)
+    return payout
 
 
-class BankAmountModal(discord.ui.Modal):
-    def __init__(self, view: "BankView", mode: str):
+class BankActionModal(AmountModal):
+    def __init__(self, view: "BankView", action: str):
+        titles = {
+            "deposit_bank": ("💳 Пополнить банковский счёт", "Сколько положить в банк?"),
+            "withdraw_bank": ("💵 Снять со счёта", "Сколько снять наличными?"),
+            "open_deposit": ("📈 Открыть вклад (+15% за 24ч)", "Сколько перевести во вклад?"),
+        }
+        title, label = titles[action]
+        super().__init__(title=title, label=label, placeholder="Например: 10000")
         self.bank_view = view
-        self.mode = mode
-        title_map = {
-            "deposit_bank": "Пополнение банка",
-            "withdraw_bank": "Снятие из банка",
-        }
-        placeholder_map = {
-            "deposit_bank": "Например: 5000 или all",
-            "withdraw_bank": "Например: 5000 или all",
-        }
-        label_map = {
-            "deposit_bank": "Сумма для перевода в банк",
-            "withdraw_bank": "Сумма для снятия из банка",
-        }
-        super().__init__(title=title_map[mode])
-        self.amount = discord.ui.TextInput(
-            label=label_map[mode],
-            placeholder=placeholder_map[mode],
-            max_length=12,
-        )
-        self.add_item(self.amount)
+        self.action = action
 
-    async def on_submit(self, interaction: discord.Interaction):
-        raw_value = str(self.amount.value).strip().lower().replace(",", "")
-        async with get_user_lock(self.bank_view.user_id):
-            user = await db.get_user(self.bank_view.user_id, self.bank_view.guild_id)
-            if not user:
-                await interaction.response.send_message("Не удалось загрузить профиль.", ephemeral=True)
-                return
-
-            if raw_value in {"all", "max", "все", "макс"}:
-                amount = int(user.get("balance", 0) or 0) if self.mode == "deposit_bank" else int(user.get("bank", 0) or 0)
-            elif raw_value.isdigit():
-                amount = int(raw_value)
-            else:
-                await interaction.response.send_message("Введи положительное число или `all`.", ephemeral=True)
-                return
-
-            if amount <= 0:
-                await interaction.response.send_message("Сумма должна быть больше нуля.", ephemeral=True)
-                return
-
-            if self.mode == "deposit_bank":
-                if int(user.get("balance", 0) or 0) < amount:
-                    await interaction.response.send_message("Не хватает наличных для пополнения банка.", ephemeral=True)
-                    return
-                user["balance"] = int(user.get("balance", 0) or 0) - amount
-                user["bank"] = int(user.get("bank", 0) or 0) + amount
-                title = "Банк пополнен"
-                description = (
-                    f"Переведено в банк: **{format_money(amount)}**\n"
-                    f"Наличные: **{format_money(user['balance'])}**\n"
-                    f"Банк: **{format_money(user['bank'])}**"
-                )
-                add_bank_entry(user, "deposit_bank", amount, "Пополнение банковского счета")
-            else:
-                if int(user.get("bank", 0) or 0) < amount:
-                    await interaction.response.send_message("В банке недостаточно денег.", ephemeral=True)
-                    return
-                user["bank"] = int(user.get("bank", 0) or 0) - amount
-                user["balance"] = int(user.get("balance", 0) or 0) + amount
-                title = "Деньги сняты"
-                description = (
-                    f"Банк: **{format_money(user['bank'])}**"
-                )
-                add_bank_entry(user, "withdraw_bank", amount, "Снятие наличных из банка")
-
-            await db.update_user(
-                self.bank_view.user_id,
-                self.bank_view.guild_id,
-                {
-                    "balance": user["balance"], 
-                    "bank": user["bank"],
-                    "bank_history": user.get("bank_history")
-                },
-            )
-            self.bank_view.user_data = user
-
-        await interaction.response.send_message(
-            embed=discord.Embed(title=title, description=description, color=COLORS["success"]),
-            ephemeral=True,
-        )
-        await self.bank_view.refresh_message()
-
-
-class DepositCreateModal(discord.ui.Modal):
-    def __init__(self, parent_view: "BankView", term_key: str):
-        self.parent_view = parent_view
-        self.term_key = term_key
-        term = DEPOSIT_TERMS[term_key]
-        super().__init__(title=f"Депозит на {term['label']}")
-        self.amount = discord.ui.TextInput(
-            label="Сумма из банковского счёта",
-            placeholder="Например: 15000 или all",
-            max_length=12,
-        )
-        self.add_item(self.amount)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        raw_value = str(self.amount.value).strip().lower().replace(",", "")
-        term = DEPOSIT_TERMS[self.term_key]
-
-        async with get_user_lock(self.parent_view.user_id):
-            user = await db.get_user(self.parent_view.user_id, self.parent_view.guild_id)
-            if not user:
-                await interaction.response.send_message("Не удалось загрузить профиль.", ephemeral=True)
-                return
-
-            current_deposit = deposit_snapshot(user)
-            if current_deposit["active"]:
-                await interaction.response.send_message("У тебя уже есть активный депозит.", ephemeral=True)
-                return
-
-            if raw_value in {"all", "max", "все", "макс"}:
-                amount = int(user.get("bank", 0) or 0)
-            elif raw_value.isdigit():
-                amount = int(raw_value)
-            else:
-                await interaction.response.send_message("Введи положительное число или `all`.", ephemeral=True)
-                return
-
-            if amount <= 0:
-                await interaction.response.send_message("Сумма должна быть больше нуля.", ephemeral=True)
-                return
-            if int(user.get("bank", 0) or 0) < amount:
-                await interaction.response.send_message("На банковском счёте недостаточно денег.", ephemeral=True)
-                return
-
-            user["bank"] = int(user.get("bank", 0) or 0) - amount
-            user["deposit_amount"] = amount
-            user["deposit_rate"] = float(term["rate"])
-            user["deposit_days"] = int(term["days"])
-            user["deposit_start"] = datetime.now(timezone.utc).isoformat()
-
-            add_bank_entry(user, "deposit_open", amount, f"Открытие депозита на {term['label']}")
-            await db.update_user(
-                self.parent_view.user_id,
-                self.parent_view.guild_id,
-                {
-                    "bank": user["bank"],
-                    "deposit_amount": user["deposit_amount"],
-                    "deposit_rate": user["deposit_rate"],
-                    "deposit_days": user["deposit_days"],
-                    "deposit_start": user["deposit_start"],
-                    "bank_history": user.get("bank_history")
-                },
-            )
-            self.parent_view.user_data = user
-
-        payout = int(amount * (1 + float(term["rate"])))
-        early_penalty = int(round(amount * EARLY_WITHDRAW_PENALTY))
-        await interaction.response.send_message(
-            embed=discord.Embed(
-                title="Депозит открыт",
-                description=(
-                    f"Срок: **{term['label']}**\n"
-                    f"Сумма: **{format_money(amount)}**\n"
-                    f"Процент: **{term['rate'] * 100:.0f}%**\n"
-                    f"К выплате при завершении: **{format_money(payout)}**\n"
-                    f"Штраф за моментальный вывод: **-{format_money(early_penalty)}**"
-                ),
-                color=COLORS["gold"],
-            ),
-            ephemeral=True,
-        )
-        await self.parent_view.refresh_message()
-
-
-class DepositTermView(discord.ui.View):
-    def __init__(self, parent_view: "BankView"):
-        super().__init__(timeout=120)
-        self.parent_view = parent_view
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.parent_view.user_id:
-            await interaction.response.send_message("Это меню депозита открыто не тобой.", ephemeral=True)
-            return False
-        return True
-
-    async def _open_modal(self, interaction: discord.Interaction, term_key: str):
-        await interaction.response.send_modal(DepositCreateModal(self.parent_view, term_key))
-
-    @discord.ui.button(label="1 день • 2%", style=discord.ButtonStyle.success)
-    async def one_day(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._open_modal(interaction, "1d")
-
-    @discord.ui.button(label="3 дня • 7%", style=discord.ButtonStyle.primary)
-    async def three_days(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._open_modal(interaction, "3d")
-
-    @discord.ui.button(label="7 дней • 20%", style=discord.ButtonStyle.danger)
-    async def seven_days(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._open_modal(interaction, "7d")
-
-
-class EarlyWithdrawConfirmView(discord.ui.View):
-    def __init__(self, parent_view: "BankView"):
-        super().__init__(timeout=120)
-        self.parent_view = parent_view
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.parent_view.user_id:
-            await interaction.response.send_message("Это подтверждение открыто не тобой.", ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label="Подтвердить вывод", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        success, payload = await self.parent_view.close_deposit(early=True)
-        if not success:
-            await interaction.response.send_message(str(payload), ephemeral=True)
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        amount = self.parse_amount()
+        if amount is None:
+            await interaction.response.send_message("Введи целое число больше 0.", ephemeral=True)
             return
-        await interaction.response.edit_message(content="Досрочный вывод выполнен.", embed=None, view=None)
-        await interaction.followup.send(embed=payload, ephemeral=True)
-        await self.parent_view.refresh_message()
 
-    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Вывод депозита отменён.", embed=None, view=None)
+        now = datetime.now(timezone.utc)
+        uid = self.bank_view.user_id
+        gid = self.bank_view.guild_id
+
+        async with get_user_lock(uid):
+            user = await db.get_user(uid, gid)
+            _settle_matured_deposit_unlocked(user, now)
+            wallet = int(user.get("balance", 0) or 0)
+            bank = int(user.get("bank", 0) or 0)
+
+            if self.action == "deposit_bank":
+                if amount > wallet:
+                    await interaction.response.send_message(f"Недостаточно наличных. На руках: {format_money(wallet)}.", ephemeral=True)
+                    return
+                user["balance"] = wallet - amount
+                user["bank"] = bank + amount
+                Database.append_bank_history(user, "deposit_in", amount, "Пополнение счёта", now=now)
+                feedback = f"На счёт зачислено **{format_money(amount)}**."
+
+            elif self.action == "withdraw_bank":
+                if amount > bank:
+                    await interaction.response.send_message(f"Недостаточно средств в банке. Доступно: {format_money(bank)}.", ephemeral=True)
+                    return
+                user["bank"] = bank - amount
+                user["balance"] = wallet + amount
+                Database.append_bank_history(user, "withdraw_out", amount, "Снятие наличных", now=now)
+                feedback = f"Снято **{format_money(amount)}** наличными."
+
+            else:  # open_deposit
+                if int(user.get("deposit", 0) or 0) > 0:
+                    await interaction.response.send_message("У тебя уже есть активный вклад! Сначала дождись его завершения.", ephemeral=True)
+                    return
+                available = wallet + bank
+                if amount > available:
+                    await interaction.response.send_message(
+                        f"Не хватает средств. Доступно суммарно (наличные + банк): {format_money(available)}.",
+                        ephemeral=True,
+                    )
+                    return
+                from_wallet = min(wallet, amount)
+                from_bank = amount - from_wallet
+                user["balance"] = wallet - from_wallet
+                user["bank"] = bank - from_bank
+                user["deposit"] = amount
+                user["deposit_end"] = (now + timedelta(hours=DEPOSIT_HOURS)).isoformat()
+                Database.append_bank_history(user, "deposit_open", amount, f"Вклад +{int(DEPOSIT_INTEREST_RATE * 100)}% на 24ч", now=now)
+                feedback = f"Открыт вклад на **{format_money(amount)}**! Через 24ч ты получишь **+{format_money(int(round(amount * DEPOSIT_INTEREST_RATE)))}** прибыли."
+
+            await db.update_user(
+                uid,
+                gid,
+                {
+                    "balance": user["balance"],
+                    "bank": user["bank"],
+                    "deposit": user["deposit"],
+                    "deposit_end": user["deposit_end"],
+                    "total_earned": user.get("total_earned", 0),
+                    "bank_history": user.get("bank_history", []),
+                    "game_stats": user.get("game_stats", {}),
+                    "quests": user.get("quests"),
+                    "daily_quests": user.get("daily_quests"),
+                    "weekly_quests": user.get("weekly_quests"),
+                },
+            )
+
+        await interaction.response.send_message(feedback, ephemeral=True)
+        await self.bank_view.refresh_panel(interaction)
 
 
-class BankView(discord.ui.View):
-    def __init__(self, user_id: int, guild_id: int, user_data: dict[str, Any] | None = None):
-        super().__init__(timeout=120)
+class BankView(BaseView):
+    def __init__(self, user_id: int, guild_id: int):
+        super().__init__(owner_id=user_id, timeout=180.0, wrong_owner_message="Этот банковский терминал открыт для другого игрока.")
         self.user_id = user_id
         self.guild_id = guild_id
-        self.user_data = user_data or {}
-        self.message: discord.Message | None = None
-        self._view_lock = asyncio.Lock()
-        self.sync_buttons()
+        self.active_tab = "overview"
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("Это меню банка открыто не тобой.", ephemeral=True)
-            return False
-        return True
+    def build_embed(self, user: dict[str, Any], member: discord.abc.User) -> discord.Embed:
+        now = datetime.now(timezone.utc)
+        wallet = int(user.get("balance", 0) or 0)
+        bank = int(user.get("bank", 0) or 0)
+        snap = deposit_snapshot(user, now)
 
-    async def reload_user(self):
-        self.user_data = await db.get_user(self.user_id, self.guild_id) or {}
-
-    def build_embed(self) -> discord.Embed:
-        return build_bank_embed(self.user_data or {})
-        user = self.user_data or {}
-        snapshot = deposit_snapshot(user)
-        embed = discord.Embed(
-            title="Банк",
-            description=(
-                f"**Наличные:** {format_money(user.get('balance', 0))}\n"
-                f"**Банковский счёт:** {format_money(user.get('bank', 0))}"
-            ),
-            color=COLORS["info"],
-            timestamp=datetime.now(timezone.utc),
-        )
-
-        if not snapshot["active"]:
-            deposit_text = (
-                "**Активный депозит:** нет\n"
-                "**Ставки:** 1 день = 2% • 3 дня = 7% • 7 дней = 20%\n"
-                f"**Штраф за моментальный вывод:** {int(EARLY_WITHDRAW_PENALTY * 100)}% от суммы"
+        if self.active_tab == "history":
+            history = Database.get_bank_history(user)
+            icons = {
+                "deposit_in": "💳",
+                "withdraw_out": "💵",
+                "deposit_open": "📈",
+                "deposit_matured": "💎",
+                "transfer_in": "📥",
+                "transfer_out": "📤",
+            }
+            if not history:
+                desc = "История банковских операций пока пуста."
+            else:
+                lines: list[str] = []
+                for item in history[:15]:
+                    icon = icons.get(str(item.get("type", "")), "🧾")
+                    ts = format_deadline_ts(parse_iso_datetime(item.get("ts")))
+                    amt = format_money(item.get("amount", 0))
+                    note = item.get("note") or "Операция"
+                    lines.append(f"{icon} **{amt}** — {note} ({ts})")
+                desc = "\n".join(lines)
+            return make_embed(
+                title="📜 Банковская выписка",
+                description=desc,
+                color=COLORS["info"],
+                author=member,
+                footer="Показаны последние 15 операций",
             )
+
+        if snap["active"]:
+            if snap["ready"]:
+                dep_block = f"💎 Вклад готов: **{format_money(snap['payout'])}** — нажми `Забрать вклад`!"
+            else:
+                dep_block = (
+                    f"Вложено: **{format_money(snap['principal'])}**\n"
+                    f"Выплата (+15%): **{format_money(snap['payout'])}**\n"
+                    f"Завершение: {format_deadline_ts(snap['end_at'])}"
+                )
         else:
-            status = "Созрел" if snapshot["matured"] else format_discord_deadline(snapshot["matures_at"])
-            deposit_text = (
-                f"**Сумма:** {format_money(snapshot['amount'])}\n"
-                f"**Процент:** {snapshot['rate'] * 100:.0f}%\n"
-                f"**Срок:** {snapshot['days']} дн.\n"
-                f"**До завершения:** {status}\n"
-                f"**Штраф за моментальный вывод:** -{format_money(snapshot['early_penalty'])}\n"
-                f"**К выплате при завершении:** {format_money(snapshot['normal_payout'])}"
-            )
-        embed.add_field(name="Депозит", value=deposit_text, inline=False)
-        embed.set_footer(text="Депозит открывается с банковского счёта.")
+            dep_block = "Нет активного вклада.\nСтавка: **+15% за 24 часа**."
+
+        embed = make_embed(
+            title="Банк",
+            description="Управление счётом, вклады под **+15% за 24ч** и история операций.",
+            color=COLORS["primary"],
+            author=member,
+            footer="Средства на счёте защищены от /steal",
+        )
+        embed.add_field(name="На руках", value=f"**{format_money(wallet)}**", inline=True)
+        embed.add_field(name="На счёте", value=f"**{format_money(bank)}**", inline=True)
+        embed.add_field(name="Итого", value=f"**{format_money(wallet + bank)}**", inline=True)
+        embed.add_field(name="Срочный вклад", value=dep_block, inline=False)
         return embed
 
-    def sync_buttons(self):
-        snapshot = deposit_snapshot(self.user_data or {})
-        if not snapshot["active"]:
-            self.deposit_action.label = "🏦 Депозит"
-            self.deposit_action.style = discord.ButtonStyle.success
-        elif snapshot["matured"]:
-            self.deposit_action.label = "✅ Забрать депозит"
-            self.deposit_action.style = discord.ButtonStyle.success
-        else:
-            self.deposit_action.label = "📤 Вывести из депозита"
-            self.deposit_action.style = discord.ButtonStyle.danger
-
-    async def refresh_message(self):
-        await self.reload_user()
-        self.sync_buttons()
+    async def refresh_panel(self, interaction: discord.Interaction) -> None:
+        user = await db.get_user(self.user_id, self.guild_id)
+        member = interaction.guild.get_member(self.user_id) if interaction.guild else interaction.user
+        embed = self.build_embed(user, member or interaction.user)
         if self.message is not None:
             try:
-                await self.message.edit(embed=self.build_embed(), view=self)
+                await self.message.edit(embed=embed, view=self)
+                return
             except Exception:
                 pass
+        await self.update_message(interaction, embed=embed, view=self)
 
-    async def close_deposit(self, *, early: bool) -> tuple[bool, discord.Embed | str]:
-        async with get_user_lock(self.user_id):
+    @discord.ui.button(label="Обзор", style=discord.ButtonStyle.primary, row=0)
+    async def overview_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            self.active_tab = "overview"
             user = await db.get_user(self.user_id, self.guild_id)
-            if not user:
-                return False, "Не удалось загрузить профиль."
+            member = interaction.guild.get_member(self.user_id) if interaction.guild else interaction.user
+            await self.update_message(interaction, embed=self.build_embed(user, member or interaction.user), view=self)
 
-            snapshot = deposit_snapshot(user)
-            if not snapshot["active"]:
-                return False, "У тебя нет активного депозита."
-
-            if not early and not snapshot["matured"]:
-                return False, "Депозит ещё не созрел."
-
-            if early:
-                payout = snapshot["early_payout"]
-                description = (
-                    f"Возвращено на банковский счёт: **{format_money(payout)}**\n"
-                    f"Штраф: **-{format_money(snapshot['early_penalty'])}**\n"
-                    "Проценты сгорели полностью."
-                )
-                color = COLORS["warning"]
-                title = "Депозит выведен досрочно"
-            else:
-                payout = snapshot["normal_payout"]
-                description = (
-                    f"Возвращено на банковский счёт: **{format_money(payout)}**\n"
-                    f"Чистая прибыль: **{format_money(snapshot['normal_profit'])}**"
-                )
-                color = COLORS["success"]
-                title = "Депозит закрыт"
-
-            user["bank"] = int(user.get("bank", 0) or 0) + payout
-            user["deposit_amount"] = 0
-            user["deposit_rate"] = 0
-            user["deposit_days"] = 0
-            user["deposit_start"] = None
-
-            add_bank_entry(user, "deposit_claim" if not early else "deposit_early", payout, description.split('\n')[0])
-            await db.update_user(
-                self.user_id,
-                self.guild_id,
-                {
-                    "bank": user["bank"],
-                    "deposit_amount": 0,
-                    "deposit_rate": 0,
-                    "deposit_days": 0,
-                    "deposit_start": None,
-                    "bank_history": user.get("bank_history")
-                },
-            )
-            self.user_data = user
-
-        embed = discord.Embed(
-            title=title,
-            description=f"{description}\nБанк: **{format_money(self.user_data['bank'])}**",
-            color=color,
-        )
-        return True, embed
-
-    @discord.ui.button(label="💰 Пополнить", style=discord.ButtonStyle.primary, row=0)
-    async def deposit_bank(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(BankAmountModal(self, "deposit_bank"))
-
-    @discord.ui.button(label="💸 Снять", style=discord.ButtonStyle.primary, row=0)
-    async def withdraw_bank(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(BankAmountModal(self, "withdraw_bank"))
-
-    @discord.ui.button(label="📜 История", style=discord.ButtonStyle.secondary, row=0)
-    async def history(self, interaction: discord.Interaction, button: discord.ui.Button):
+    @discord.ui.button(label="История", style=discord.ButtonStyle.secondary, row=0)
+    async def history_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with self._view_lock:
-            await self.reload_user()
-            history = self.user_data.get("bank_history", [])
-            if not history:
-                await interaction.response.send_message("История операций пуста.", ephemeral=True)
-                return
-            
-            lines = []
-            for entry in history:
-                ts = datetime.fromisoformat(entry["timestamp"]).strftime("%d.%m %H:%M")
-                prefix = "+" if entry["type"] in ["deposit_bank", "deposit_claim", "transfer_received"] else "-"
-                amount_formatted = format_money(entry["amount"])
-                lines.append(f"`{ts}` **{prefix}{amount_formatted}** | {entry['description']}")
-            
-            embed = discord.Embed(
-                title="📜 История банковских операций",
-                description="\n".join(lines),
-                color=COLORS["info"]
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            self.active_tab = "history"
+            user = await db.get_user(self.user_id, self.guild_id)
+            member = interaction.guild.get_member(self.user_id) if interaction.guild else interaction.user
+            await self.update_message(interaction, embed=self.build_embed(user, member or interaction.user), view=self)
 
-    @discord.ui.button(label="🏦 Депозит", style=discord.ButtonStyle.success, row=0)
-    async def deposit_action(self, interaction: discord.Interaction, button: discord.ui.Button):
+    @discord.ui.button(label="Пополнить", style=discord.ButtonStyle.secondary, row=1)
+    async def dep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(BankActionModal(self, "deposit_bank"))
+
+    @discord.ui.button(label="Снять", style=discord.ButtonStyle.secondary, row=1)
+    async def with_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(BankActionModal(self, "withdraw_bank"))
+
+    @discord.ui.button(label="Открыть вклад", style=discord.ButtonStyle.secondary, row=1)
+    async def open_dep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(BankActionModal(self, "open_deposit"))
+
+    @discord.ui.button(label="Забрать вклад", style=discord.ButtonStyle.success, row=1)
+    async def claim_dep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with self._view_lock:
-            await self.reload_user()
-            self.sync_buttons()
-            snapshot = deposit_snapshot(self.user_data)
-            if not snapshot["active"]:
-                await interaction.response.send_message(
-                    "Выбери срок депозита. После выбора откроется окно для ввода суммы.",
-                    view=DepositTermView(self),
-                    ephemeral=True,
-                )
-                return
-
-            if snapshot["matured"]:
-                success, payload = await self.close_deposit(early=False)
-                if not success:
-                    await interaction.response.send_message(str(payload), ephemeral=True)
+            now = datetime.now(timezone.utc)
+            async with get_user_lock(self.user_id):
+                user = await db.get_user(self.user_id, self.guild_id)
+                snap = deposit_snapshot(user, now)
+                if not snap["active"]:
+                    await interaction.response.send_message("У тебя сейчас нет активного вклада.", ephemeral=True)
                     return
-                await interaction.response.send_message(embed=payload, ephemeral=True)
-                await self.refresh_message()
-                return
-
-            await interaction.response.send_message(
-                (
-                    f"Ты собираешься вывести депозит досрочно.\n"
-                    f"Штраф: **-{format_money(snapshot['early_penalty'])}**\n"
-                    "Проценты будут потеряны полностью."
-                ),
-                view=EarlyWithdrawConfirmView(self),
-                ephemeral=True,
-            )
-
-    @discord.ui.button(label="Обновить", style=discord.ButtonStyle.secondary, row=0)
-    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._view_lock:
-            await interaction.response.defer()
-            await self.reload_user()
-            self.sync_buttons()
-            await interaction.edit_original_response(embed=self.build_embed(), view=self)
-            self.message = await remember_interaction_message(interaction, self.message)
-
-    async def on_timeout(self):
-        for child in self.children:
-            if hasattr(child, "disabled"):
-                child.disabled = True
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                pass
-            schedule_message_cleanup(self.message, delay_seconds=0)
+                if not snap["ready"]:
+                    await interaction.response.send_message(
+                        f"Вклад ещё не созрел. Завершение: {format_deadline_ts(snap['end_at'])}.",
+                        ephemeral=True,
+                    )
+                    return
+                payout = _settle_matured_deposit_unlocked(user, now)
+                await db.update_user(
+                    self.user_id,
+                    self.guild_id,
+                    {
+                        "bank": user["bank"],
+                        "deposit": 0,
+                        "deposit_end": None,
+                        "total_earned": user["total_earned"],
+                        "bank_history": user.get("bank_history", []),
+                        "game_stats": user.get("game_stats", {}),
+                    },
+                )
+            await interaction.response.send_message(f"Вклад закрыт! На банковский счёт зачислено **{format_money(payout)}**.", ephemeral=True)
+            await self.refresh_panel(interaction)
 
 
 class BankCog(commands.Cog, name="Bank"):
-    def __init__(self, bot):
+    def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="bank", description="Открыть банковский интерфейс")
-    async def bank(self, interaction: discord.Interaction, player: discord.Member | None = None):
+    @app_commands.command(name="bank", description="Открыть банковский терминал, вклады и историю")
+    async def bank(self, interaction: discord.Interaction):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
             return
         if not await safe_defer(interaction):
             return
 
-        target = player or interaction.user
-        user = await db.get_user(target.id, interaction.guild_id)
-        if not user:
-            await safe_edit_original_response(interaction, content="Не удалось загрузить профиль.", embed=None, view=None)
-            return
+        now = datetime.now(timezone.utc)
+        async with get_user_lock(interaction.user.id):
+            user = await db.get_user(interaction.user.id, interaction.guild_id)
+            matured = _settle_matured_deposit_unlocked(user, now)
+            if matured > 0:
+                await db.update_user(
+                    interaction.user.id,
+                    interaction.guild_id,
+                    {
+                        "bank": user["bank"],
+                        "deposit": 0,
+                        "deposit_end": None,
+                        "total_earned": user["total_earned"],
+                        "bank_history": user.get("bank_history", []),
+                        "game_stats": user.get("game_stats", {}),
+                    },
+                )
 
-        if target.id != interaction.user.id:
-            await safe_edit_original_response(
-                interaction,
-                content=None,
-                embed=build_bank_embed(user, member=target, read_only=True),
-                view=None,
-            )
-            return
-
-        view = BankView(interaction.user.id, interaction.guild_id, user)
-        if not await safe_edit_original_response(interaction, content=None, embed=view.build_embed(), view=view):
-            return
-        view.message = await remember_interaction_message(interaction, view.message)
+        view = BankView(interaction.user.id, interaction.guild_id or 0)
+        embed = view.build_embed(user, interaction.user)
+        await safe_edit_original_response(interaction, embed=embed, view=view)
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            pass
 
     @app_commands.command(name="transfer", description="Перевести деньги другому игроку")
-    async def transfer(self, interaction: discord.Interaction, recipient: discord.Member, amount: int):
+    async def transfer(self, interaction: discord.Interaction, member: discord.Member, amount: int):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
             return
-
-        if recipient.bot or recipient.id == interaction.user.id or amount <= 0:
-            await interaction.response.send_message("Некорректный перевод.", ephemeral=True)
+        if member.id == interaction.user.id:
+            await interaction.response.send_message("Нельзя переводить деньги самому себе.", ephemeral=True)
+            return
+        if member.bot:
+            await interaction.response.send_message("Нельзя переводить деньги ботам.", ephemeral=True)
+            return
+        if amount <= 0:
+            await interaction.response.send_message("Сумма перевода должна быть больше нуля.", ephemeral=True)
+            return
+        if not await safe_defer(interaction):
             return
 
-        u1, u2 = sorted([interaction.user.id, recipient.id])
-        async with get_user_lock(u1):
-            async with get_user_lock(u2):
-                sender = await db.get_user(interaction.user.id, interaction.guild_id)
-                if sender is None or int(sender.get("balance", 0) or 0) < amount:
-                    await interaction.response.send_message(
-                        f"Не хватает денег. Баланс: {format_money(sender.get('balance', 0) if sender else 0)}",
-                        ephemeral=True,
-                    )
-                    return
-                receiver = await db.get_user(recipient.id, interaction.guild_id)
-                if receiver is None:
-                    await interaction.response.send_message("Не удалось загрузить получателя.", ephemeral=True)
-                    return
+        now = datetime.now(timezone.utc)
+        async with acquire_two_user_locks(interaction.user.id, member.id):
+            sender = await db.get_user(interaction.user.id, interaction.guild_id)
+            recipient = await db.get_user(member.id, interaction.guild_id)
+            sender_wallet = int(sender.get("balance", 0) or 0)
+            if amount > sender_wallet:
+                await safe_edit_original_response(
+                    interaction,
+                    embed=make_embed(
+                        title="❌ Перевод отклонён",
+                        description=f"Недостаточно наличных! На руках: **{format_money(sender_wallet)}**.",
+                        color="danger",
+                    ),
+                )
+                return
 
-                sender["balance"] = int(sender.get("balance", 0) or 0) - amount
-                receiver["balance"] = int(receiver.get("balance", 0) or 0) + amount
-                
-                add_bank_entry(sender, "transfer_sent", amount, f"Перевод игроку {recipient.display_name}")
-                add_bank_entry(receiver, "transfer_received", amount, f"Перевод от игрока {interaction.user.display_name}")
+            sender["balance"] = sender_wallet - amount
+            recipient["balance"] = int(recipient.get("balance", 0) or 0) + amount
+            Database.append_bank_history(sender, "transfer_out", amount, f"Перевод -> {member.display_name}", now=now)
+            Database.append_bank_history(recipient, "transfer_in", amount, f"Перевод от {interaction.user.display_name}", now=now)
 
-                await db.update_user(interaction.user.id, interaction.guild_id, {
+            await db.update_user(
+                interaction.user.id,
+                interaction.guild_id,
+                {
                     "balance": sender["balance"],
-                    "bank_history": sender.get("bank_history")
-                })
-                await db.update_user(recipient.id, interaction.guild_id, {
-                    "balance": receiver["balance"],
-                    "bank_history": receiver.get("bank_history")
-                })
+                    "bank_history": sender.get("bank_history", []),
+                    "game_stats": sender.get("game_stats", {}),
+                },
+            )
+            await db.update_user(
+                member.id,
+                interaction.guild_id,
+                {
+                    "balance": recipient["balance"],
+                    "bank_history": recipient.get("bank_history", []),
+                    "game_stats": recipient.get("game_stats", {}),
+                },
+            )
 
-        embed = discord.Embed(
-            title="Перевод выполнен",
+        embed = make_embed(
+            title="💸 Перевод выполнен",
             description=(
-                f"От: {interaction.user.mention}\n"
-                f"Кому: {recipient.mention}\n"
-                f"Сумма: **{format_money(amount)}**"
+                f"Отправитель: {interaction.user.mention}\n"
+                f"Получатель: {member.mention}\n"
+                f"Сумма: **{format_money(amount)}**\n\n"
+                f"Остаток на руках: **{format_money(sender['balance'])}**"
             ),
-            color=COLORS["success"],
+            color="success",
+            author=interaction.user,
         )
-        await interaction.response.send_message(embed=embed)
+        await safe_edit_original_response(interaction, embed=embed)
 
 
-async def setup(bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(BankCog(bot))

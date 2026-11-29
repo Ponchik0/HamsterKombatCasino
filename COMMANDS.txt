@@ -1,77 +1,51 @@
-## Economy
+## Экономика и Банк
+/profile - профиль игрока, капитал, баффы и кастомизация
+/daily - ежедневный бонус и серия дней
+/hourly - почасовой бонус
+/work - рабочая смена
+/crime - выбрать криминальное дело с риском
+/slut - рискованная подработка
+/bank - банковский счёт, вклад +15% и выписка операций
+/transfer - безопасный перевод денег другому игроку
+/stats - подробная статистика игр
+/top - глобальный топ богачей
 
-/profile - player profile
-/daily - daily reward
-/hourly - hourly reward
-/work - work for money
-/crime - risky money action
-/slut - high risk quick money
-/stats - detailed stats
-/top - leaderboard by net worth
+## Казино и PvP
+/blackjack - блэкджек против дилера или игрока (PvP)
+/bj - короткая команда блэкджека
+/roulette - европейская рулетка
+/slots - игровой автомат
+/dice - кости (до x5)
+/cases - магазин и просмотр кейсов
+/opencase - открыть кейс из инвентаря
+/fortunewheel - ежедневное колесо фортуны
+/steal - попытка кражи наличных (блокируется щитом)
+/duel - дуэль с другим игроком на ставку
 
-## Bank
+## Рыбалка и Экспедиции
+/fish - рыбалка (время суток, погода, хот-споты, боссы)
+/inventory - инвентарь рыбы, предметов, кейсов и урожая
+/dig - раскопки (усиливаются Сканером с /blackmarket)
+/dive - погружение за кладами (усиливается Баллоном)
 
-/bank - bank account, deposit and withdrawal interface
-/transfer - send money to another player
+## Дом, Магазин и Бизнесы
+/house - дом, улучшения, подвал с GPU, крипта, сад, аренда, мебель
+/businesses - биржа 30 бизнесов
+/mybusinesses - сбор дохода и автосбор бизнесов
+/shop - единый магазин (VIP, обмен гемов, титулы, темы, дома, рыбалка, сад, ИКЕА, щит)
 
-## Games
+## Системы, Кланы и Утилиты
+/battlepass (/bp) - сезонный боевой пропуск
+/quests - ежедневные и недельные квесты
+/contracts - ежедневные контракты за репутацию
+/blackmarket - контрабанда и снаряжение для вылазок
+/timers - перезарядки всех команд и статус мира рыбалки
+/create_clan, /clan_info, /clan_invite - управление кланами
+/lottery, /buy_ticket, /rank - лотерея и таблица рангов
+/hohelp - справочник по командам
+/updates - список последних изменений
 
-/blackjack - blackjack
-/bj - short blackjack command
-/roulette - roulette
-/slots - slots
-/dice - dice
-/steal - steal from another player
-/duel - duel another player
-/cases - browse cases
-/opencase - open a case directly
-/fortunewheel - spin the daily wheel
-
-## Fishing
-
-/fish - go fishing
-/inventory - fish and items inventory
-
-## Business and House
-
-/businesses - business market
-/mybusinesses - owned businesses and income
-/house - your house, garden, crypto, rent and decor
-
-## Systems
-
-/contracts - daily contracts
-/blackmarket - black market
-/updates - latest bot updates
-/casinoinfo - main help menu
-/shop - central shop
-/battlepass - seasonal battle pass
-/bp - short battle pass command
-
-## Clans
-
-/create_clan - create a clan
-/clan_info - clan information
-/clan_invite - invite to clan
-
-## Misc
-
-/lottery - current lottery jackpot
-/buy_ticket - buy lottery ticket
-/rank - current rank
-
-## Admin
-
-/give_money
-/give_gems
-/set_vip
-/reset_profile
-/give_business
-/clear_businesses
-/draw_lottery
-
-## Notes
-
-- `/shop` is now the main purchase hub for VIP, exchange, real estate, fishing, gardening and decor
-- `/battlepass` and `/bp` open the same seasonal battle pass view
-- `/house` opens your personal home screen with tabs for home, garden, crypto, rent and decor
+## Админ-команды
+/setting - настройка игрового канала и роли активности сервера
+/give_money, /give_gems, /set_vip, /reset_profile
+/give_business, /clear_businesses, /draw_lottery

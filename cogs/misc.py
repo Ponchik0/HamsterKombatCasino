@@ -1,120 +1,182 @@
-﻿import discord
+from __future__ import annotations
+
+import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import ADMIN_IDS, COLORS, RANKS, get_rank
+from config import ADMIN_IDS, RANKS, get_next_rank, get_rank
+from core.locks import get_user_lock
 from database import db
-from utils import check_channel, create_embed, send_wrong_channel_message
+from ui.theme import format_money, make_embed, progress_bar
+from utils import check_channel, safe_defer, safe_edit_original_response, send_wrong_channel_message
 
-
-def get_next_rank(balance: int):
-    for rank_name, rank_data in sorted(RANKS.items(), key=lambda item: item[1]['min']):
-        if rank_data['min'] > balance:
-            return {'name': rank_name, **rank_data}
-    return None
+LOTTERY_TICKET_PRICE = 100
 
 
 class MiscCog(commands.Cog, name="Misc"):
-    def __init__(self, bot):
+    def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="lottery", description="View the current lottery jackpot")
+    @app_commands.command(name="lottery", description="Текущий джекпот лотереи и твои билеты")
     async def lottery(self, interaction: discord.Interaction):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
             return
+        if not await safe_defer(interaction):
+            return
 
-        jackpot = await db.get_lottery_jackpot(interaction.guild_id)
-        await interaction.response.send_message(
-            embed=create_embed(
-                "Lottery",
-                f"Current jackpot: **${jackpot:,}**\nBuy a ticket with `/buy_ticket` for **$100**.",
-                COLORS['gold'],
+        jackpot = await db.get_lottery_jackpot()
+        my_tickets = await db.get_lottery_ticket_count(interaction.user.id)
+        total_tickets = await db.get_lottery_ticket_count(None)
+        chance = round((my_tickets / total_tickets) * 100, 1) if total_tickets > 0 else 0.0
+
+        embed = make_embed(
+            title="🎟️ Серверная лотерея",
+            description=(
+                f"🏆 **Текущий джекпот:** **{format_money(jackpot)}**\n"
+                f"🎫 **Цена билета:** **{format_money(LOTTERY_TICKET_PRICE)}**\n\n"
+                f"Твои билеты: **{my_tickets}** из **{total_tickets}** (шанс: `{chance}%`)\n"
+                "Купить билеты: `/buy_ticket`"
+            ),
+            color="gold",
+            author=interaction.user,
+        )
+        await safe_edit_original_response(interaction, embed=embed)
+
+    @app_commands.command(name="buy_ticket", description="Купить билет лотереи ($100)")
+    @app_commands.describe(count="Сколько билетов купить (1–50)")
+    async def buy_ticket(self, interaction: discord.Interaction, count: int = 1):
+        if not await check_channel(interaction):
+            await send_wrong_channel_message(interaction)
+            return
+        if count < 1 or count > 50:
+            await interaction.response.send_message("Можно купить от 1 до 50 билетов за раз.", ephemeral=True)
+            return
+        if not await safe_defer(interaction):
+            return
+
+        total_cost = count * LOTTERY_TICKET_PRICE
+        async with get_user_lock(interaction.user.id):
+            user = await db.get_user(interaction.user.id, interaction.guild_id)
+            wallet = int(user.get("balance", 0) or 0)
+            if wallet < total_cost:
+                await safe_edit_original_response(
+                    interaction,
+                    embed=make_embed(title="❌ Недостаточно средств", description=f"Нужно {format_money(total_cost)}.", color="danger"),
+                )
+                return
+            user["balance"] = wallet - total_cost
+            await db.update_user(interaction.user.id, interaction.guild_id, {"balance": user["balance"]})
+
+            bought = 0
+            for _ in range(count):
+                ok = await db.buy_lottery_ticket(interaction.user.id, interaction.guild_id or 0, LOTTERY_TICKET_PRICE)
+                if ok:
+                    bought += 1
+
+            if bought < count:
+                refund = (count - bought) * LOTTERY_TICKET_PRICE
+                user["balance"] = int(user["balance"]) + refund
+                await db.update_user(interaction.user.id, interaction.guild_id, {"balance": user["balance"]})
+
+        if bought == 0:
+            await safe_edit_original_response(
+                interaction,
+                embed=make_embed(title="❌ Ошибка покупки", description="База лотереи недоступна — средства полностью возвращены.", color="danger"),
             )
+            return
+
+        jackpot = await db.get_lottery_jackpot()
+        await safe_edit_original_response(
+            interaction,
+            embed=make_embed(
+                title="🎫 Билеты куплены!",
+                description=f"Куплено билетов: **{bought}** за **{format_money(bought * LOTTERY_TICKET_PRICE)}**.\nДжекпот вырос до **{format_money(jackpot)}**!",
+                color="success",
+                author=interaction.user,
+            ),
         )
 
-    @app_commands.command(name="buy_ticket", description="Buy a lottery ticket for $100")
-    async def buy_ticket(self, interaction: discord.Interaction):
+    @app_commands.command(name="draw_lottery", description="[ADMIN] Провести розыгрыш лотереи")
+    async def draw_lottery(self, interaction: discord.Interaction):
+        is_admin = interaction.user.id in ADMIN_IDS or (
+            interaction.guild is not None and interaction.user.guild_permissions.administrator
+        )
+        if not is_admin:
+            await interaction.response.send_message("Только администраторы могут запускать розыгрыш лотереи.", ephemeral=True)
+            return
+        if not await safe_defer(interaction):
+            return
+
+        res = await db.draw_lottery()
+        if not res:
+            await safe_edit_original_response(
+                interaction,
+                embed=make_embed(title="🎟️ Нет участников", description="В текущем тираже ещё не куплено ни одного билета.", color="warning"),
+            )
+            return
+
+        winner_id, jackpot = res
+        async with get_user_lock(winner_id):
+            winner = await db.get_user(winner_id, interaction.guild_id)
+            winner["balance"] = int(winner.get("balance", 0) or 0) + jackpot
+            winner["total_earned"] = int(winner.get("total_earned", 0) or 0) + jackpot
+            await db.update_user(
+                winner_id,
+                interaction.guild_id,
+                {"balance": winner["balance"], "total_earned": winner["total_earned"]},
+            )
+
+        await safe_edit_original_response(
+            interaction,
+            embed=make_embed(
+                title="🎉 Розыгрыш лотереи завершён!",
+                description=f"Победитель: <@{winner_id}>\nВыигрыш: **{format_money(jackpot)}**!",
+                color="gold",
+            ),
+        )
+
+    @app_commands.command(name="rank", description="Твой текущий ранг опыта и путь до следующего")
+    async def rank(self, interaction: discord.Interaction):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
             return
-
-        user = await db.get_user(interaction.user.id, interaction.guild_id)
-        if user['balance'] < 100:
-            await interaction.response.send_message("You need $100 to buy a ticket.", ephemeral=True)
-            return
-
-        user['balance'] -= 100
-        await db.update_user(interaction.user.id, interaction.guild_id, user)
-        ticket_number = await db.buy_lottery_ticket(interaction.user.id, interaction.guild_id)
-
-        if not ticket_number:
-            await interaction.response.send_message("Failed to buy a ticket. Try again later.", ephemeral=True)
-            return
-
-        jackpot = await db.get_lottery_jackpot(interaction.guild_id)
-        embed = discord.Embed(title="Lottery Ticket Purchased", color=COLORS['success'])
-        embed.add_field(name="Ticket", value=f"**#{ticket_number}**", inline=True)
-        embed.add_field(name="Jackpot", value=f"**${jackpot:,}**", inline=True)
-        embed.add_field(name="Balance", value=f"**${user['balance']:,}**", inline=True)
-        await interaction.response.send_message(embed=embed)
-
-    @app_commands.command(name="rank", description="View your current rank")
-    async def rank_command(self, interaction: discord.Interaction):
-        if not await check_channel(interaction):
-            await send_wrong_channel_message(interaction)
+        if not await safe_defer(interaction):
             return
 
         user = await db.get_user(interaction.user.id, interaction.guild_id)
-        rank = get_rank(user['balance'])
-        next_rank = get_next_rank(user['balance'])
+        xp = int(user.get("xp", 0) or 0)
+        level = int(user.get("level", 1) or 1)
+        rank_key, rank_meta = get_rank(xp)
+        next_rank = get_next_rank(xp)
 
-        description = (
-            f"Current rank: **{rank['name']}**\n"
-            f"Dollars: **${user['balance']:,}**\n"
-            f"Bonus multiplier: **x{rank['bonus']}**"
-        )
         if next_rank:
-            description += (
-                f"\n\nNext rank: **{next_rank['name']}**\n"
-                f"Needed: **${next_rank['min'] - user['balance']:,}** more"
+            nr_key, nr_meta = next_rank
+            span = max(1, int(nr_meta["min"]) - int(rank_meta["min"]))
+            prog = xp - int(rank_meta["min"])
+            next_block = (
+                f"До **{nr_meta['emoji']} {nr_meta.get('name_ru', nr_key)}**:\n"
+                f"{progress_bar(prog, span, length=12)} `{xp:,} / {nr_meta['min']:,} XP`"
             )
         else:
-            description += "\n\nYou already reached the top rank."
+            next_block = f"{progress_bar(10, 10, length=12)} **Максимальный ранг достигнут!**"
 
-        await interaction.response.send_message(
-            embed=create_embed("Rank", description, rank['color'])
+        ladder = "\n".join(
+            f"{m['emoji']} **{m.get('name_ru', k)}** (`{m['min']:,}+ XP`) — множитель ×{m['bonus']}"
+            for k, m in RANKS.items()
         )
-
-    @app_commands.command(name="draw_lottery", description="[ADMIN] Draw the lottery winner")
-    async def draw_lottery(self, interaction: discord.Interaction):
-        if interaction.user.id not in ADMIN_IDS:
-            await interaction.response.send_message("Admin only.", ephemeral=True)
-            return
-
-        result = await db.draw_lottery(interaction.guild_id)
-        if not result:
-            await interaction.response.send_message("No tickets were sold.", ephemeral=True)
-            return
-
-        winner = await db.get_user(result['winner_id'], interaction.guild_id)
-        winner['balance'] += result['jackpot']
-        await db.update_user(result['winner_id'], interaction.guild_id, winner)
-
-        winner_user = self.bot.get_user(result['winner_id'])
-        if winner_user is None:
-            try:
-                winner_user = await self.bot.fetch_user(result['winner_id'])
-            except Exception:
-                winner_user = None
-
-        winner_label = winner_user.mention if winner_user else f"<@{result['winner_id']}>"
-        embed = discord.Embed(title="Lottery Draw", color=COLORS['gold'])
-        embed.add_field(name="Winner", value=winner_label, inline=False)
-        embed.add_field(name="Ticket", value=f"**#{result['ticket_number']}**", inline=True)
-        embed.add_field(name="Jackpot", value=f"**${result['jackpot']:,}**", inline=True)
-        await interaction.response.send_message(embed=embed)
+        embed = make_embed(
+            title=f"{rank_meta['emoji']} Ранг: {rank_meta.get('name_ru', rank_key)}",
+            description=(
+                f"Уровень: **{level}** • Опыт: **{xp:,} XP**\n"
+                f"{next_block}\n\n"
+                f"**Лестница рангов:**\n{ladder}"
+            ),
+            color=rank_meta["color"],
+            author=interaction.user,
+        )
+        await safe_edit_original_response(interaction, embed=embed)
 
 
-async def setup(bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(MiscCog(bot))

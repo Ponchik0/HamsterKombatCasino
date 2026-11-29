@@ -15,8 +15,8 @@ def _kyiv_timezone():
 
 KYIV_TZ = _kyiv_timezone()
 
-SEASON_ID = "spring_2026"
-SEASON_NAME = "Весенний сезон 2026"
+SEASON_ID = "season_1"
+SEASON_NAME = "Сезон 1"
 SEASON_PREMIUM_COST = 100_000
 SEASON_MAX_TIERS = 20
 SEASON_XP_PER_TIER = 100
@@ -39,14 +39,10 @@ PROFILE_TITLES: dict[str, dict[str, Any]] = {
     "fish_psychic": {"name": "Рыбный телепат", "display": "<< FISH PSYCHIC >>"},
     "panic_investor": {"name": "Паник-инвестор", "display": "[ PANIC INVESTOR ]"},
     "sofa_tycoon": {"name": "Диванный магнат", "display": "< SOFA TYCOON >"},
-    "easter_hunter": {"name": "Охотник за яйцами", "display": "{ EASTER HUNTER }"},
-    "spring_chronicler": {"name": "Летописец весны", "display": "[ SPRING CHRONICLER ]"},
-    "easter_secret_keeper": {"name": "Хранитель пасхальных тайн", "display": "{ EASTER KEEPER }"},
-    "spring_archivist": {"name": "Архивариус весны", "display": "<< SPRING ARCHIVIST >>"},
 }
 
 PROFILE_THEMES: dict[str, dict[str, Any]] = {
-    "classic": {"name": "Классика", "color": 0x3498DB},
+    "classic": {"name": "Классика", "color": 0x5865F2},
     "neon": {
         "name": "Frost",
         "color": 0xCFEAFF,
@@ -72,21 +68,29 @@ PROFILE_THEMES: dict[str, dict[str, Any]] = {
         "color": 0x2E1A47,
         "image_url": "https://i.pinimg.com/originals/dd/3d/40/dd3d40b02db42630c4952fe1c6b819ba.gif",
     },
-    "mint_bunny": {
-        "name": "Mint Bunny",
-        "color": 0xA8E6CF,
-        "image_url": "https://i.pinimg.com/originals/7d/b3/89/7db389786b7754560cb38796784295b4.gif",
-    },
-    "moon_hare": {
-        "name": "Moon Hare",
-        "color": 0xC7C3FF,
-        "image_url": "https://i.pinimg.com/originals/44/16/b0/4416b0ca2b067c5a4fa5dc1d1cfa17cf.gif",
-    },
     "sakura": {
         "name": "Sakura",
         "color": 0xFFB6C1,
         "image_url": "https://i.pinimg.com/736x/e3/d9/a9/e3d9a9830de5dce351cfeeeec52b7b46.jpg",
     },
+}
+
+TITLE_SHOP_ITEMS: dict[str, dict[str, Any]] = {
+    "glitch_master": {"name": "Мастер сбоя", "price": 75_000, "description": "Редкий цифровой титул для профиля."},
+    "wallet_destroyer": {"name": "Убийца зарплат", "price": 120_000, "description": "Для тех, кто не экономит на ставках."},
+    "lord_of_memes": {"name": "Лорд мемов", "price": 150_000, "description": "Легендарный титул для завсегдатаев чата."},
+    "pro_afk": {"name": "Профессиональный АФК", "price": 90_000, "description": "Пассивный доход работает даже во сне."},
+    "fish_psychic": {"name": "Рыбный телепат", "price": 180_000, "description": "Слышит клёв ещё до заброса снасти."},
+    "panic_investor": {"name": "Паник-инвестор", "price": 220_000, "description": "Покупает на хаях, но всё равно в плюсе."},
+    "sofa_tycoon": {"name": "Диванный магнат", "price": 300_000, "description": "Империя строится, не вставая с дивана."},
+}
+
+THEME_SHOP_ITEMS: dict[str, dict[str, Any]] = {
+    "neon": {"name": "Frost", "price": 80_000, "description": "Холодный ледяной фон с мягким голубым акцентом."},
+    "ember": {"name": "Bloom", "price": 110_000, "description": "Тёплая неоново-розовая эстетика для профиля."},
+    "abyss": {"name": "Abyss", "price": 200_000, "description": "Глубокий тёмно-синий стиль океанской бездны."},
+    "void": {"name": "Void", "price": 320_000, "description": "Фиолетовая пустота с премиальным оформлением."},
+    "sakura": {"name": "Sakura", "price": 160_000, "description": "Эстетика цветущей сакуры с мягким розовым баннером."},
 }
 
 SEASON_FREE_REWARDS: list[dict[str, Any]] = [

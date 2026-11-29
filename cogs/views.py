@@ -1,1055 +1,448 @@
-import asyncio
-import random
+from __future__ import annotations
+
+from datetime import datetime, timezone
 
 import discord
 
 from config import COLORS
-from database import db, get_user_lock
-from utils import add_xp, record_player_progress, schedule_message_cleanup
-
-
-def format_money(value: int) -> str:
-    return f"${int(value):,}"
-
-
-def _game_user_update_payload(user: dict, *, include_inventory: bool = False) -> dict:
-    payload = {
-        "balance": user.get("balance", 0),
-        "gems": user.get("gems", 0),
-        "game_stats": user.get("game_stats", {}),
-        "games_played": user.get("games_played", 0),
-        "total_wagered": user.get("total_wagered", 0),
-        "last_game": user.get("last_game"),
-        "last_bet": user.get("last_bet", 0),
-        "total_won": user.get("total_won", 0),
-        "total_lost": user.get("total_lost", 0),
-        "win_streak": user.get("win_streak", 0),
-        "best_streak": user.get("best_streak", 0),
-    }
-    if include_inventory:
-        payload["inventory"] = user.get("inventory")
-    return payload
+from core.locks import acquire_two_user_locks, get_user_lock
+from database import db
+from game_logic import calculate_hand_value, create_deck, format_hand
+from ui.cards import render_blackjack_table
+from ui.components import BaseView
+from ui.theme import format_money, make_embed
+from utils import add_xp_unlocked, check_quest_progress_unlocked, update_game_stats_unlocked
 
 
 class BlackjackGame:
-    CARD_EMOJI = {
-        "A": "<:Ace_Card:1486059838403383429>",
-        "2": "<:2_Card:1486059993491832942>",
-        "3": "<:3_Card:1486060030947102874>",
-        "4": "<:4_Card:1486060077759725688>",
-        "5": "<:5_Card:1486060145573232783>",
-        "6": "<:6_Card:1486060183108190279>",
-        "7": "<:7_Card:1486060305841786960>",
-        "8": "<:8_Card:1486060362062233610>",
-        "9": "<:9_Card:1486060403858346069>",
-        "10": "<:10_Card:1486060440651042907>",
-        "J": "<:Joker_Card:1486060575212572703>",
-        "Q": "<:Queen_Card:1486060536885153842>",
-        "K": "<:King_Card:1486060624399302870>",
-    }
+    """Solo Blackjack state machine."""
 
-    def __init__(self, user_id: int, guild_id: int, bet: int, multiplayer: bool = False):
-        self.user_id = user_id
-        self.guild_id = guild_id
-        self.bet = bet
-        self.base_bet = bet
-        self.multiplayer = multiplayer
-        self.deck = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"] * 4
-        random.shuffle(self.deck)
-        self.player_hands = [
-            {
-                "cards": [self.deck.pop(), self.deck.pop()],
-                "bet": bet,
-                "done": False,
-                "doubled": False,
-                "split_from_pair": False,
-            }
-        ]
-        self.dealer_hand = [self.deck.pop(), self.deck.pop()]
-        self.total_wagered = bet
-        self.insurance_bet = 0
-        self.insurance_taken = False
+    def __init__(self, user_id: int, guild_id: int, bet: int):
+        self.user_id = int(user_id)
+        self.guild_id = int(guild_id)
+        self.bet = int(bet)
+        self.deck = create_deck(2)
+        self.player_hand: list[tuple[str, str]] = [self.deck.pop(), self.deck.pop()]
+        self.dealer_hand: list[tuple[str, str]] = [self.deck.pop(), self.deck.pop()]
+        self.doubled = False
         self.finished = False
+        self.outcome_text = ""
 
-    def hand_value(self, hand: list[str]) -> int:
-        value = sum(11 if card == "A" else 10 if card in "JQK" else int(card) for card in hand)
-        aces = hand.count("A")
-        while value > 21 and aces:
-            value -= 10
-            aces -= 1
-        return value
+    @property
+    def player_score(self) -> int:
+        return calculate_hand_value(self.player_hand)
 
-    def is_natural_blackjack(self, hand: list[str]) -> bool:
-        return len(hand) == 2 and self.hand_value(hand) == 21
+    @property
+    def dealer_score(self) -> int:
+        return calculate_hand_value(self.dealer_hand)
 
-    @staticmethod
-    def card_score(card: str) -> int:
-        return 11 if card == "A" else 10 if card in "JQK" else int(card)
+    def hit(self) -> tuple[str, str]:
+        card = self.deck.pop()
+        self.player_hand.append(card)
+        return card
 
-    def current_hand_index(self) -> int | None:
-        for index, hand in enumerate(self.player_hands):
-            if not bool(hand.get("done")):
-                return index
-        return None
-
-    def current_hand(self) -> dict[str, object] | None:
-        index = self.current_hand_index()
-        if index is None:
-            return None
-        return self.player_hands[index]
-
-    def all_hands_done(self) -> bool:
-        return all(bool(hand.get("done")) for hand in self.player_hands)
-
-    def can_double(self) -> bool:
-        hand = self.current_hand()
-        if hand is None:
-            return False
-        return len(hand["cards"]) == 2 and not bool(hand.get("doubled"))
-
-    def can_split(self) -> bool:
-        hand = self.current_hand()
-        if hand is None or len(self.player_hands) > 1:
-            return False
-        cards = hand["cards"]
-        if len(cards) != 2:
-            return False
-        return self.card_score(cards[0]) == self.card_score(cards[1])
-
-    def insurance_available(self) -> bool:
-        hand = self.current_hand()
-        if hand is None:
-            return False
-        return self.dealer_hand[0] == "A" and not self.insurance_taken and len(hand["cards"]) == 2
-
-    def insurance_cost(self) -> int:
-        return max(1, int(round(self.base_bet / 2)))
-
-    def take_insurance(self):
-        self.insurance_taken = True
-        self.insurance_bet = self.insurance_cost()
-        self.total_wagered += self.insurance_bet
-
-    def split_current_hand(self):
-        index = self.current_hand_index()
-        if index is None:
-            return
-        hand = self.player_hands[index]
-        card_a, card_b = hand["cards"]
-        bet = int(hand["bet"])
-        self.total_wagered += bet
-        self.player_hands[index] = {
-            "cards": [card_a, self.deck.pop()],
-            "bet": bet,
-            "done": False,
-            "doubled": False,
-            "split_from_pair": True,
-        }
-        self.player_hands.insert(
-            index + 1,
-            {
-                "cards": [card_b, self.deck.pop()],
-                "bet": bet,
-                "done": False,
-                "doubled": False,
-                "split_from_pair": True,
-            },
-        )
-
-    def double_current_hand(self):
-        hand = self.current_hand()
-        if hand is None:
-            return
-        extra = int(hand["bet"])
-        hand["bet"] = extra * 2
-        hand["doubled"] = True
-        hand["cards"].append(self.deck.pop())
-        hand["done"] = True
-        self.total_wagered += extra
-
-    def hit_current_hand(self):
-        hand = self.current_hand()
-        if hand is None:
-            return
-        hand["cards"].append(self.deck.pop())
-        if self.hand_value(hand["cards"]) >= 21:
-            hand["done"] = True
-
-    def stand_current_hand(self):
-        hand = self.current_hand()
-        if hand is None:
-            return
-        hand["done"] = True
-
-    def _cards_line(self, hand: list[str]) -> str:
-        return " ".join(self.CARD_EMOJI.get(card, "[CARD]") for card in hand)
-
-    def get_game_embed(self, show_dealer: bool = False) -> discord.Embed:
-        dealer_visible = self.dealer_hand[0]
-        dealer_visible_card = self.CARD_EMOJI.get(dealer_visible, "[CARD]")
-
-        if show_dealer:
-            dealer_cards = self._cards_line(self.dealer_hand)
-            dealer_faces = " ".join(self.dealer_hand)
-            dealer_total = str(self.hand_value(self.dealer_hand))
-            dealer_hint = "Карты дилера открыты."
-        else:
-            dealer_cards = f"{dealer_visible_card} 🂠"
-            dealer_faces = f"{dealer_visible} + скрытая"
-            dealer_total = "?"
-            dealer_hint = f"Открыта первая карта дилера: **{dealer_visible}**"
-
-        embed = discord.Embed(
-            title="🃏 БЛЭКДЖЕК",
-            description=(
-                f"Базовая ставка: **{format_money(self.base_bet)}**\n"
-                f"Всего поставлено: **{format_money(self.total_wagered)}**\n"
-                f"{dealer_hint}"
-            ),
-            color=COLORS["info"],
-        )
-        embed.add_field(
-            name="Дилер",
-            value=f"{dealer_cards}\nКарты: **{dealer_faces}**\nСумма: **{dealer_total}**",
-            inline=False,
-        )
-
-        current_index = self.current_hand_index()
-        for index, hand in enumerate(self.player_hands, start=1):
-            cards = hand["cards"]
-            player_value = self.hand_value(cards)
-            player_cards = self._cards_line(cards)
-            player_faces = " ".join(cards)
-            marker = " • твой ход" if current_index == index - 1 and not show_dealer else ""
-            hand_name = f"Рука {index}{marker}" if len(self.player_hands) > 1 else f"Ты{marker}"
-            flags: list[str] = []
-            if bool(hand.get("doubled")):
-                flags.append("Удвоение")
-            if bool(hand.get("split_from_pair")):
-                flags.append("После сплита")
-            extra_line = f"\nРежим: **{' • '.join(flags)}**" if flags else ""
-            embed.add_field(
-                name=hand_name,
-                value=(
-                    f"{player_cards}\n"
-                    f"Карты: **{player_faces}**\n"
-                    f"Сумма: **{player_value}**\n"
-                    f"Ставка: **{format_money(int(hand['bet']))}**"
-                    f"{extra_line}"
-                ),
-                inline=False,
-            )
-
-        if self.insurance_taken:
-            embed.add_field(
-                name="Страховка",
-                value=f"Куплена на **{format_money(self.insurance_bet)}**",
-                inline=False,
-            )
-
-        embed.set_footer(text="Нужно набрать больше дилера, но не перебрать 21.")
-        return embed
+    def dealer_play(self) -> None:
+        while self.dealer_score < 17:
+            self.dealer_hand.append(self.deck.pop())
 
 
-class MinesGame:
-    def __init__(self, user_id: int, bet: int, mines_count: int = 5):
-        self.user_id = user_id
-        self.bet = bet
-        self.mines_count = mines_count
-        self.mines = random.sample(range(25), mines_count)
-        self.revealed: list[int] = []
-        self.active = True
-        self.multiplier = 1.0
+class BlackjackView(BaseView):
+    """Standard Embed + BaseView Blackjack table with rendered PNG table image."""
 
-
-class BlackjackView(discord.ui.View):
-    def __init__(self, game: BlackjackGame):
-        super().__init__(timeout=120)
+    def __init__(self, game: BlackjackGame, player_user: discord.abc.User):
+        super().__init__(owner_id=game.user_id, timeout=180.0, wrong_owner_message="Это чужой стол блэкджека.")
         self.game = game
-        self.message: discord.Message | None = None
-        self._lock = asyncio.Lock()
-        self._sync_buttons()
+        self.player_user = player_user
+        self._settled = False
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.game.user_id:
-            await interaction.response.send_message("Это не твоя игра в блэкджек.", ephemeral=True)
-            return False
-        return True
+    def build_payload(
+        self,
+        *,
+        hide_dealer: bool = True,
+        color: int = COLORS["primary"],
+        status_banner: str = "Твой ход",
+    ) -> tuple[discord.Embed, list[discord.File]]:
+        dealer_score_text = "?" if hide_dealer else str(self.game.dealer_score)
+        desc = self.game.outcome_text or "Выбери действие: добрать (`Ещё`), остановиться (`Хватит`) или удвоить (`Удвоить`)."
+        embed = make_embed(
+            title=f"Блэкджек • Ставка {format_money(self.game.bet)}",
+            description=desc,
+            color=color,
+            author=self.player_user,
+        )
+        table_buf = render_blackjack_table(
+            player_name=self.player_user.display_name,
+            player_hand=self.game.player_hand,
+            dealer_hand=self.game.dealer_hand,
+            player_score=self.game.player_score,
+            dealer_score=self.game.dealer_score,
+            bet=self.game.bet,
+            hide_dealer=hide_dealer,
+            status_banner=status_banner,
+            status_color=color,
+        )
+        files: list[discord.File] = []
+        if table_buf is not None:
+            files.append(discord.File(table_buf, filename="bj_table.png"))
+            embed.set_image(url="attachment://bj_table.png")
+        else:
+            embed.add_field(name=f"Твоя рука ({self.game.player_score})", value=format_hand(self.game.player_hand), inline=True)
+            embed.add_field(
+                name=f"Дилер ({dealer_score_text})",
+                value=format_hand(self.game.dealer_hand, hide_second=hide_dealer),
+                inline=True,
+            )
+        return embed, files
 
-    def _disable_buttons(self):
+    async def finish_game(self, interaction: discord.Interaction | None = None, *, natural_bj: bool = False) -> None:
+        if self._settled:
+            return
+        self._settled = True
+        self.game.finished = True
         for child in self.children:
-            if isinstance(child, discord.ui.Button):
+            if hasattr(child, "disabled"):
                 child.disabled = True
 
-    def _sync_buttons(self):
-        hand_exists = self.game.current_hand() is not None and not self.game.finished
-        self.hit.disabled = not hand_exists
-        self.stand.disabled = not hand_exists
-        self.double_down.disabled = not self.game.can_double()
-        self.split_hand.disabled = not self.game.can_split()
-        self.take_insurance.disabled = not self.game.insurance_available()
+        p_score = self.game.player_score
+        if p_score <= 21 and not natural_bj:
+            self.game.dealer_play()
+        d_score = self.game.dealer_score
+        bet = self.game.bet
+        now = datetime.now(timezone.utc)
 
-    async def on_timeout(self):
-        if self.game.finished or self.message is None:
-            return
-        self._disable_buttons()
-        try:
-            await self.message.edit(view=self)
-        except Exception:
-            pass
-        schedule_message_cleanup(self.message, delay_seconds=0)
-
-    async def _finish_game(self, interaction: discord.Interaction):
-        if self.game.finished:
-            return
-
-        self.game.finished = True
-        self._disable_buttons()
-        await interaction.response.defer()
-
-        all_bust = all(self.game.hand_value(hand["cards"]) > 21 for hand in self.game.player_hands)
-        while not all_bust and self.game.hand_value(self.game.dealer_hand) < 17:
-            self.game.dealer_hand.append(self.game.deck.pop())
-
-        dealer_value = self.game.hand_value(self.game.dealer_hand)
-        dealer_blackjack = self.game.is_natural_blackjack(self.game.dealer_hand)
-        payout_amount = 0
-        total_losses = 0
-        hand_summaries: list[str] = []
-        any_natural_blackjack = False
-
-        for index, hand in enumerate(self.game.player_hands, start=1):
-            hand_cards = hand["cards"]
-            hand_bet = int(hand["bet"])
-            hand_value = self.game.hand_value(hand_cards)
-            player_blackjack = self.game.is_natural_blackjack(hand_cards) and not bool(hand.get("split_from_pair"))
-            any_natural_blackjack = any_natural_blackjack or player_blackjack
-
-            if hand_value > 21:
-                hand_result = "перебор"
-                payout = 0
-                total_losses += hand_bet
-            elif player_blackjack and not dealer_blackjack:
-                hand_result = "блэкджек"
-                payout = int(hand_bet * 2.5)
-                payout_amount += payout
-            elif dealer_blackjack and player_blackjack:
-                hand_result = "ничья по блэкджеку"
-                payout = hand_bet
-                payout_amount += payout
-            elif dealer_blackjack:
-                hand_result = "дилер с блэкджеком"
-                payout = 0
-                total_losses += hand_bet
-            elif dealer_value > 21 or hand_value > dealer_value:
-                hand_result = "победа"
-                payout = hand_bet * 2
-                payout_amount += payout
-            elif hand_value == dealer_value:
-                hand_result = "ничья"
-                payout = hand_bet
-                payout_amount += payout
-            else:
-                hand_result = "поражение"
-                payout = 0
-                total_losses += hand_bet
-
-            payout_text = format_money(payout) if payout > 0 else format_money(0)
-            hand_summaries.append(
-                f"Рука {index}: **{hand_result.title()}** • ставка **{format_money(hand_bet)}** • выплата **{payout_text}**"
-            )
-
-        insurance_payout = 0
-        if self.game.insurance_taken:
-            if dealer_blackjack:
-                insurance_payout = self.game.insurance_bet * 3
-                payout_amount += insurance_payout
-                hand_summaries.append(
-                    f"Страховка: **сработала** • выплата **{format_money(insurance_payout)}**"
-                )
-            else:
-                total_losses += self.game.insurance_bet
-                hand_summaries.append(
-                    f"Страховка: **не сыграла** • потеря **{format_money(self.game.insurance_bet)}**"
-                )
-
-        net_result = payout_amount - self.game.total_wagered
-        if len(self.game.player_hands) == 1 and hand_summaries and "Блэкджек" in hand_summaries[0]:
-            result_text = "Блэкджек"
-            color = COLORS["gold"]
-        elif net_result > 0:
-            result_text = "Победа"
-            color = COLORS["success"]
-        elif net_result == 0:
-            result_text = "Ничья"
-            color = COLORS["info"]
+        if natural_bj and p_score == 21 and d_score != 21:
+            payout = int(round(bet * 2.5))
+            profit = payout - bet
+            won, push = True, False
+            color, banner = COLORS["gold"], "Блэкджек"
+            self.game.outcome_text = f"Блэкджек (3:2). Выплата: **{format_money(payout)}** (чистыми +{format_money(profit)})."
+        elif p_score > 21:
+            payout, won, push = 0, False, False
+            color, banner = COLORS["danger"], "Перебор"
+            self.game.outcome_text = f"Перебор ({p_score}). Ставка {format_money(bet)} проиграна."
+        elif d_score > 21 or p_score > d_score:
+            payout, won, push = bet * 2, True, False
+            color, banner = COLORS["success"], "Победа"
+            self.game.outcome_text = f"Победа. Зачислено **{format_money(payout)}**."
+        elif p_score == d_score:
+            payout, won, push = bet, False, True
+            color, banner = COLORS["warning"], "Ничья"
+            self.game.outcome_text = f"Ничья. Ставка {format_money(bet)} возвращена."
         else:
-            result_text = "Поражение"
-            color = COLORS["error"]
+            payout, won, push = 0, False, False
+            color, banner = COLORS["danger"], "Поражение"
+            self.game.outcome_text = f"Дилер победил ({d_score} против {p_score})."
 
-        easter_lines: list[str] = []
         async with get_user_lock(self.game.user_id):
             user = await db.get_user(self.game.user_id, self.game.guild_id)
-            if not user:
-                await interaction.followup.send("Не удалось загрузить профиль.", ephemeral=True)
-                return
+            if payout > 0:
+                user["balance"] = int(user.get("balance", 0) or 0) + payout
 
-            user.setdefault("game_stats", {})
-            user["game_stats"].setdefault("blackjack", {"played": 0, "won": 0})
-            user["game_stats"]["blackjack"]["played"] += 1
-            user["games_played"] = user.get("games_played", 0) + 1
-            user["total_wagered"] = user.get("total_wagered", 0) + self.game.total_wagered
-            user["last_game"] = "blackjack"
-            user["last_bet"] = self.game.base_bet
-            user["balance"] += payout_amount
-            user["total_won"] = user.get("total_won", 0) + payout_amount
-            user["total_lost"] = user.get("total_lost", 0) + total_losses
-
-            if net_result > 0:
-                user["game_stats"]["blackjack"]["won"] += 1
-                user["win_streak"] = user.get("win_streak", 0) + 1
-                user["best_streak"] = max(user.get("best_streak", 0), user["win_streak"])
-
-                if user["win_streak"] == 5:
-                    user["gems"] += 5
-                elif user["win_streak"] == 10:
-                    user["gems"] += 15
-                elif user["win_streak"] == 25:
-                    user["gems"] += 50
-                elif user["win_streak"] == 50:
-                    user["gems"] += 100
-            elif net_result < 0:
-                user["win_streak"] = 0
-
-            if net_result > 0:
-                from easter_event import grant_easter_drops
-
-                easter_cog = interaction.client.get_cog("EasterEvent")
-                easter_payload = grant_easter_drops(
-                    user,
-                    "blackjack_win",
-                    guild_state=easter_cog.get_cached_guild_state(self.game.guild_id) if easter_cog else None,
-                    natural_blackjack=any_natural_blackjack,
-                )
-                easter_lines = list(easter_payload["lines"])
-                if easter_cog and int(easter_payload.get("server_points", 0) or 0) > 0:
-                    easter_lines.extend(await easter_cog.apply_server_progress(self.game.guild_id, int(easter_payload.get("server_points", 0) or 0)))
+            if not push:
+                net_gain = max(0, payout - bet) if won else 0
+                update_game_stats_unlocked(user, "blackjack", won=won, bet=bet, money_earned=net_gain)
+                add_xp_unlocked(user, 35 if won else 12, now=now)
+            else:
+                check_quest_progress_unlocked(user, "play", 1, now=now)
+                add_xp_unlocked(user, 15, now=now)
 
             await db.update_user(
                 self.game.user_id,
                 self.game.guild_id,
-                _game_user_update_payload(user, include_inventory=True),
+                {
+                    "balance": user["balance"],
+                    "games_played": user.get("games_played", 0),
+                    "games_won": user.get("games_won", 0),
+                    "win_streak": user.get("win_streak", 0),
+                    "max_win_streak": user.get("max_win_streak", 0),
+                    "total_earned": user.get("total_earned", 0),
+                    "total_lost": user.get("total_lost", 0),
+                    "xp": user.get("xp", 0),
+                    "level": user.get("level", 1),
+                    "rank": user.get("rank", "Bronze"),
+                    "stats": user.get("stats", {}),
+                    "quests": user.get("quests", {}),
+                    "daily_quests": user.get("daily_quests", []),
+                    "weekly_quests": user.get("weekly_quests", []),
+                    "game_stats": user.get("game_stats", {}),
+                },
             )
-            fresh_user = await db.get_user(self.game.user_id, self.game.guild_id)
-            if fresh_user:
-                user = fresh_user
 
-        asyncio.create_task(
-            record_player_progress(
-                self.game.user_id,
-                self.game.guild_id,
-                action="play",
-                amount=1,
-                money=payout_amount,
-                games=1,
-                wins=1 if net_result > 0 else 0,
-            )
-        )
+        embed, files = self.build_payload(hide_dealer=False, color=color, status_banner=banner)
+        if interaction is not None:
+            await self.update_message(interaction, embed=embed, view=None, attachments=files)
 
-        if net_result > 0:
-            await add_xp(self.game.user_id, self.game.guild_id, 20)
-            fresh_user = await db.get_user(self.game.user_id, self.game.guild_id)
-            if fresh_user:
-                user = fresh_user
-
-        embed = self.game.get_game_embed(show_dealer=True)
-        embed.color = color
-        embed.description = (
-            f"Всего поставлено: **{format_money(self.game.total_wagered)}**\n"
-            f"Итог: **{result_text}**\n"
-            f"Баланс: **{format_money(int(user.get('balance', 0)))}**"
-        )
-        embed.add_field(name="Результат по рукам", value="\n".join(hand_summaries), inline=False)
-        if easter_lines:
-            embed.add_field(name="Пасха 2026", value="\n".join(easter_lines), inline=False)
-        await interaction.edit_original_response(embed=embed, view=self)
-        self.message = interaction.message or self.message
-        schedule_message_cleanup(self.message)
-
-    @discord.ui.button(label="Ещё карту", style=discord.ButtonStyle.success, row=0)
-    async def hit(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._lock:
+    @discord.ui.button(label="Ещё", style=discord.ButtonStyle.primary, row=0)
+    async def hit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
             if self.game.finished:
-                await interaction.response.send_message("Эта игра уже завершена.", ephemeral=True)
                 return
+            self.double_btn.disabled = True
+            self.game.hit()
+            if self.game.player_score >= 21:
+                await self.finish_game(interaction)
+                return
+            embed, files = self.build_payload(hide_dealer=True)
+            await self.update_message(interaction, embed=embed, view=self, attachments=files)
 
-            self.game.hit_current_hand()
-            if self.game.all_hands_done():
-                await self._finish_game(interaction)
-            else:
-                self._sync_buttons()
-                await interaction.response.edit_message(embed=self.game.get_game_embed(), view=self)
-
-    @discord.ui.button(label="Стоп", style=discord.ButtonStyle.primary, row=0)
-    async def stand(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._lock:
+    @discord.ui.button(label="Хватит", style=discord.ButtonStyle.secondary, row=0)
+    async def stand_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
             if self.game.finished:
-                await interaction.response.send_message("Эта игра уже завершена.", ephemeral=True)
                 return
-            self.game.stand_current_hand()
-            if self.game.all_hands_done():
-                await self._finish_game(interaction)
-            else:
-                self._sync_buttons()
-                await interaction.response.edit_message(embed=self.game.get_game_embed(), view=self)
+            await self.finish_game(interaction)
 
     @discord.ui.button(label="Удвоить", style=discord.ButtonStyle.secondary, row=0)
-    async def double_down(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._lock:
-            if self.game.finished or not self.game.can_double():
-                await interaction.response.send_message("Сейчас удвоение недоступно.", ephemeral=True)
+    async def double_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            if self.game.finished or self.game.doubled or len(self.game.player_hand) != 2:
                 return
-
-            current_hand = self.game.current_hand()
-            extra_bet = int(current_hand["bet"]) if current_hand is not None else 0
+            extra = self.game.bet
             async with get_user_lock(self.game.user_id):
                 user = await db.get_user(self.game.user_id, self.game.guild_id)
-                if not user:
-                    await interaction.response.send_message("Не удалось загрузить профиль.", ephemeral=True)
+                wallet = int(user.get("balance", 0) or 0)
+                if wallet < extra:
+                    await interaction.response.send_message(
+                        f"Для удвоения нужно ещё **{format_money(extra)}** на руках.",
+                        ephemeral=True,
+                    )
                     return
-                if int(user.get("balance", 0) or 0) < extra_bet:
-                    await interaction.response.send_message("Не хватает денег для удвоения.", ephemeral=True)
-                    return
-                user["balance"] = int(user.get("balance", 0) or 0) - extra_bet
+                user["balance"] = wallet - extra
                 await db.update_user(self.game.user_id, self.game.guild_id, {"balance": user["balance"]})
 
-            self.game.double_current_hand()
-            if self.game.all_hands_done():
-                await self._finish_game(interaction)
-            else:
-                self._sync_buttons()
-                await interaction.response.edit_message(embed=self.game.get_game_embed(), view=self)
-
-    @discord.ui.button(label="Сплит", style=discord.ButtonStyle.secondary, row=1)
-    async def split_hand(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._lock:
-            if self.game.finished or not self.game.can_split():
-                await interaction.response.send_message("Сейчас сплит недоступен.", ephemeral=True)
-                return
-
-            current_hand = self.game.current_hand()
-            split_cost = int(current_hand["bet"]) if current_hand is not None else 0
-            async with get_user_lock(self.game.user_id):
-                user = await db.get_user(self.game.user_id, self.game.guild_id)
-                if not user:
-                    await interaction.response.send_message("Не удалось загрузить профиль.", ephemeral=True)
-                    return
-                if int(user.get("balance", 0) or 0) < split_cost:
-                    await interaction.response.send_message("Не хватает денег для сплита.", ephemeral=True)
-                    return
-                user["balance"] = int(user.get("balance", 0) or 0) - split_cost
-                await db.update_user(self.game.user_id, self.game.guild_id, {"balance": user["balance"]})
-
-            self.game.split_current_hand()
-            self._sync_buttons()
-            await interaction.response.edit_message(embed=self.game.get_game_embed(), view=self)
-
-    @discord.ui.button(label="Страховка", style=discord.ButtonStyle.secondary, row=1)
-    async def take_insurance(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._lock:
-            if self.game.finished or not self.game.insurance_available():
-                await interaction.response.send_message("Страховка сейчас недоступна.", ephemeral=True)
-                return
-
-            insurance_cost = self.game.insurance_cost()
-            async with get_user_lock(self.game.user_id):
-                user = await db.get_user(self.game.user_id, self.game.guild_id)
-                if not user:
-                    await interaction.response.send_message("Не удалось загрузить профиль.", ephemeral=True)
-                    return
-                if int(user.get("balance", 0) or 0) < insurance_cost:
-                    await interaction.response.send_message("Не хватает денег на страховку.", ephemeral=True)
-                    return
-                user["balance"] = int(user.get("balance", 0) or 0) - insurance_cost
-                await db.update_user(self.game.user_id, self.game.guild_id, {"balance": user["balance"]})
-
-            self.game.take_insurance()
-            self._sync_buttons()
-            await interaction.response.edit_message(embed=self.game.get_game_embed(), view=self)
+            self.game.bet *= 2
+            self.game.doubled = True
+            self.game.hit()
+            await self.finish_game(interaction)
 
 
 class BlackjackPvpGame:
-    def __init__(self, challenger: discord.Member, opponent: discord.Member, guild_id: int, bet: int):
-        self.guild_id = guild_id
-        self.bet = bet
+    """Two-player PvP Blackjack state machine."""
+
+    def __init__(self, p1_id: int, p2_id: int, guild_id: int, bet: int):
+        self.p1_id = int(p1_id)
+        self.p2_id = int(p2_id)
+        self.guild_id = int(guild_id)
+        self.bet = int(bet)
+        self.deck = create_deck(2)
+        self.hands: dict[int, list[tuple[str, str]]] = {
+            self.p1_id: [self.deck.pop(), self.deck.pop()],
+            self.p2_id: [self.deck.pop(), self.deck.pop()],
+        }
+        self.stood: set[int] = set()
+        self.turn = self.p1_id
         self.finished = False
-        self.deck = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"] * 4
-        random.shuffle(self.deck)
-        self.players = [
-            {
-                "id": challenger.id,
-                "name": challenger.display_name,
-                "mention": challenger.mention,
-                "hand": [self.deck.pop(), self.deck.pop()],
-                "stood": False,
-                "busted": False,
-            },
-            {
-                "id": opponent.id,
-                "name": opponent.display_name,
-                "mention": opponent.mention,
-                "hand": [self.deck.pop(), self.deck.pop()],
-                "stood": False,
-                "busted": False,
-            },
-        ]
-        self.turn_index = 0
 
-    def hand_value(self, hand: list[str]) -> int:
-        value = sum(11 if card == "A" else 10 if card in "JQK" else int(card) for card in hand)
-        aces = hand.count("A")
-        while value > 21 and aces:
-            value -= 10
-            aces -= 1
-        return value
+    def score(self, uid: int) -> int:
+        return calculate_hand_value(self.hands[uid])
 
-    def current_player(self) -> dict:
-        return self.players[self.turn_index]
+    def advance_turn(self) -> None:
+        other = self.p2_id if self.turn == self.p1_id else self.p1_id
+        if other not in self.stood and self.score(other) < 21:
+            self.turn = other
+        elif self.turn not in self.stood and self.score(self.turn) < 21:
+            pass
+        else:
+            self.finished = True
 
-    def get_player(self, user_id: int):
-        for player in self.players:
-            if player["id"] == user_id:
-                return player
-        return None
 
-    def advance_turn(self):
-        for _ in range(len(self.players)):
-            self.turn_index = (self.turn_index + 1) % len(self.players)
-            candidate = self.players[self.turn_index]
-            if not candidate["stood"] and not candidate["busted"]:
+class BlackjackPvpInviteView(BaseView):
+    def __init__(self, p1: discord.abc.User, p2: discord.abc.User, guild_id: int, bet: int):
+        super().__init__(owner_id=None, timeout=90.0)
+        self.p1 = p1
+        self.p2 = p2
+        self.guild_id = int(guild_id)
+        self.bet = int(bet)
+        self._resolved = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id not in (self.p1.id, self.p2.id):
+            await interaction.response.send_message("Этот вызов адресован другим игрокам.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Принять", style=discord.ButtonStyle.success, row=0)
+    async def accept_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            if interaction.user.id != self.p2.id:
+                await interaction.response.send_message("Принять вызов может только приглашённый игрок.", ephemeral=True)
                 return
+            if self._resolved:
+                return
+            self._resolved = True
 
-    def all_locked(self) -> bool:
-        return all(player["stood"] or player["busted"] for player in self.players)
+            async with acquire_two_user_locks(self.p1.id, self.p2.id):
+                u1 = await db.get_user(self.p1.id, self.guild_id)
+                u2 = await db.get_user(self.p2.id, self.guild_id)
+                b1 = int(u1.get("balance", 0) or 0)
+                b2 = int(u2.get("balance", 0) or 0)
+                if b1 < self.bet or b2 < self.bet:
+                    await self.update_message(
+                        interaction,
+                        embed=make_embed(
+                            title="Вызов отменён",
+                            description="У одного из игроков недостаточно средств для ставки.",
+                            color="danger",
+                        ),
+                        view=None,
+                    )
+                    return
 
-    def determine_winner(self):
-        valid_players = []
-        for player in self.players:
-            total = self.hand_value(player["hand"])
-            if total <= 21:
-                valid_players.append((player, total))
+                u1["balance"] = b1 - self.bet
+                u2["balance"] = b2 - self.bet
+                await db.update_user(self.p1.id, self.guild_id, {"balance": u1["balance"]})
+                await db.update_user(self.p2.id, self.guild_id, {"balance": u2["balance"]})
 
-        if not valid_players:
-            return None
-        if len(valid_players) == 1:
-            return valid_players[0][0]
-        if valid_players[0][1] == valid_players[1][1]:
-            return None
-        return max(valid_players, key=lambda item: item[1])[0]
+            game = BlackjackPvpGame(self.p1.id, self.p2.id, self.guild_id, self.bet)
+            pvp_view = BlackjackPvpView(game, self.p1, self.p2)
+            pvp_view.message = self.message
+            await self.update_message(interaction, embed=pvp_view.build_embed(), view=pvp_view)
 
-    def get_embed(self, description: str | None = None) -> discord.Embed:
-        embed = discord.Embed(
-            title="🃏 МУЛЬТИПЛЕЕР-БЛЭКДЖЕК",
-            description=description
-            or (
-                f"Ставка с каждого: **{format_money(self.bet)}**\n"
-                f"Общий банк: **{format_money(self.bet * 2)}**\n"
-                f"Сейчас ходит: **{self.current_player()['name']}**"
-            ),
-            color=COLORS["info"],
-        )
-
-        for index, player in enumerate(self.players, start=1):
-            cards = " ".join(BlackjackGame.CARD_EMOJI.get(card, "[CARD]") for card in player["hand"])
-            faces = " ".join(player["hand"])
-            total = self.hand_value(player["hand"])
-            if player["busted"]:
-                status = "Перебор"
-            elif player["stood"]:
-                status = "Остановился"
-            elif player["id"] == self.current_player()["id"] and not self.finished:
-                status = "Ходит сейчас"
-            else:
-                status = "Ожидает"
-
-            embed.add_field(
-                name=f"Игрок {index} — {player['name']}",
-                value=(
-                    f"Упоминание: {player['mention']}\n"
-                    f"{cards}\n"
-                    f"Карты: **{faces}**\n"
-                    f"Сумма: **{total}**\n"
-                    f"Статус: **{status}**"
+    @discord.ui.button(label="Отклонить", style=discord.ButtonStyle.danger, row=0)
+    async def decline_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            if self._resolved:
+                return
+            self._resolved = True
+            await self.update_message(
+                interaction,
+                embed=make_embed(
+                    title="Вызов отклонён",
+                    description=f"{interaction.user.mention} отклонил партию.",
+                    color="warning",
                 ),
-                inline=False,
+                view=None,
             )
 
-        embed.set_footer(text="Игроки ходят по очереди. Побеждает тот, кто ближе к 21 без перебора.")
+
+class BlackjackPvpView(BaseView):
+    def __init__(self, game: BlackjackPvpGame, p1: discord.abc.User, p2: discord.abc.User):
+        super().__init__(owner_id=None, timeout=180.0)
+        self.game = game
+        self.p1 = p1
+        self.p2 = p2
+        self._settled = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id not in (self.game.p1_id, self.game.p2_id):
+            await interaction.response.send_message("Ты не участвуешь в этой партии.", ephemeral=True)
+            return False
+        if interaction.user.id != self.game.turn:
+            await interaction.response.send_message("Сейчас ход другого игрока.", ephemeral=True)
+            return False
+        return True
+
+    def build_embed(self, *, summary: str | None = None, color: int = COLORS["purple"]) -> discord.Embed:
+        turn_user = self.p1 if self.game.turn == self.game.p1_id else self.p2
+        desc = summary or f"Сейчас ходит: {turn_user.mention}\nБанк стола: **{format_money(self.game.bet * 2)}**"
+        embed = make_embed(
+            title="PvP Блэкджек",
+            description=desc,
+            color=color,
+            footer=f"Ставка с каждого: {format_money(self.game.bet)}",
+        )
+        embed.add_field(
+            name=f"{self.p1.display_name} ({self.game.score(self.p1.id)})",
+            value=format_hand(self.game.hands[self.p1.id]),
+            inline=True,
+        )
+        embed.add_field(
+            name=f"{self.p2.display_name} ({self.game.score(self.p2.id)})",
+            value=format_hand(self.game.hands[self.p2.id]),
+            inline=True,
+        )
         return embed
 
-
-class BlackjackPvpInviteView(discord.ui.View):
-    def __init__(self, challenger: discord.Member, opponent: discord.Member, guild_id: int, bet: int):
-        super().__init__(timeout=120)
-        self.challenger = challenger
-        self.opponent = opponent
-        self.guild_id = guild_id
-        self.bet = bet
-        self.message: discord.Message | None = None
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.opponent.id:
-            await interaction.response.send_message("Принять или отклонить вызов может только приглашённый игрок.", ephemeral=True)
-            return False
-        return True
-
-    async def on_timeout(self):
+    async def _finish_game(self, interaction: discord.Interaction) -> None:
+        if self._settled:
+            return
+        self._settled = True
+        self.game.finished = True
         for child in self.children:
-            if isinstance(child, discord.ui.Button):
-                child.disabled = True
-        if self.message is not None:
-            try:
-                embed = discord.Embed(
-                    title="🃏 МУЛЬТИПЛЕЕР-БЛЭКДЖЕК",
-                    description=f"{self.opponent.mention} не ответил на вызов от {self.challenger.mention}.",
-                    color=COLORS["warning"],
+            child.disabled = True
+
+        s1 = self.game.score(self.p1.id)
+        s2 = self.game.score(self.p2.id)
+        valid1 = s1 <= 21
+        valid2 = s2 <= 21
+
+        pot = self.game.bet * 2
+        winner_id: int | None = None
+        if valid1 and (not valid2 or s1 > s2):
+            winner_id = self.p1.id
+        elif valid2 and (not valid1 or s2 > s1):
+            winner_id = self.p2.id
+
+        now = datetime.now(timezone.utc)
+        async with acquire_two_user_locks(self.p1.id, self.p2.id):
+            u1 = await db.get_user(self.p1.id, self.game.guild_id)
+            u2 = await db.get_user(self.p2.id, self.game.guild_id)
+
+            if winner_id is None:
+                u1["balance"] = int(u1.get("balance", 0) or 0) + self.game.bet
+                u2["balance"] = int(u2.get("balance", 0) or 0) + self.game.bet
+                check_quest_progress_unlocked(u1, "play", 1, now=now)
+                check_quest_progress_unlocked(u2, "play", 1, now=now)
+                add_xp_unlocked(u1, 20, now=now)
+                add_xp_unlocked(u2, 20, now=now)
+                summary = f"Ничья. Оба игрока возвращают по **{format_money(self.game.bet)}**."
+                color = COLORS["warning"]
+            else:
+                winner_user, loser_user = (u1, u2) if winner_id == self.p1.id else (u2, u1)
+                winner_obj = self.p1 if winner_id == self.p1.id else self.p2
+                winner_user["balance"] = int(winner_user.get("balance", 0) or 0) + pot
+                update_game_stats_unlocked(winner_user, "blackjack_pvp", won=True, bet=self.game.bet, money_earned=self.game.bet)
+                update_game_stats_unlocked(loser_user, "blackjack_pvp", won=False, bet=self.game.bet, money_earned=0)
+                add_xp_unlocked(winner_user, 45, now=now)
+                add_xp_unlocked(loser_user, 15, now=now)
+                summary = f"Победил {winner_obj.mention} — выигрыш **{format_money(pot)}**."
+                color = COLORS["success"]
+
+            for uid, row in ((self.p1.id, u1), (self.p2.id, u2)):
+                await db.update_user(
+                    uid,
+                    self.game.guild_id,
+                    {
+                        "balance": row["balance"],
+                        "games_played": row.get("games_played", 0),
+                        "games_won": row.get("games_won", 0),
+                        "win_streak": row.get("win_streak", 0),
+                        "max_win_streak": row.get("max_win_streak", 0),
+                        "total_earned": row.get("total_earned", 0),
+                        "total_lost": row.get("total_lost", 0),
+                        "xp": row.get("xp", 0),
+                        "level": row.get("level", 1),
+                        "rank": row.get("rank", "Bronze"),
+                        "stats": row.get("stats", {}),
+                        "quests": row.get("quests", {}),
+                        "daily_quests": row.get("daily_quests", []),
+                        "weekly_quests": row.get("weekly_quests", []),
+                        "game_stats": row.get("game_stats", {}),
+                    },
                 )
-                await self.message.edit(embed=embed, view=self)
-            except Exception:
-                pass
-            schedule_message_cleanup(self.message, delay_seconds=0)
 
-    @discord.ui.button(label="Принять", style=discord.ButtonStyle.success)
-    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
-        first_id, second_id = sorted([self.challenger.id, self.opponent.id])
-        async with get_user_lock(first_id):
-            async with get_user_lock(second_id):
-                challenger_user = await db.get_user(self.challenger.id, self.guild_id)
-                opponent_user = await db.get_user(self.opponent.id, self.guild_id)
+        await self.update_message(interaction, embed=self.build_embed(summary=summary, color=color), view=None)
 
-                if not challenger_user or not opponent_user:
-                    for child in self.children:
-                        if isinstance(child, discord.ui.Button):
-                            child.disabled = True
-                    await interaction.response.edit_message(
-                        embed=discord.Embed(
-                            title="🃏 МУЛЬТИПЛЕЕР-БЛЭКДЖЕК",
-                            description="Не удалось загрузить профили игроков. Вызов закрыт.",
-                            color=COLORS["error"],
-                        ),
-                        view=self,
-                    )
-                    return
-                if challenger_user.get("balance", 0) < self.bet:
-                    for child in self.children:
-                        if isinstance(child, discord.ui.Button):
-                            child.disabled = True
-                    await interaction.response.edit_message(
-                        embed=discord.Embed(
-                            title="🃏 МУЛЬТИПЛЕЕР-БЛЭКДЖЕК",
-                            description=f"У {self.challenger.mention} уже не хватает денег на ставку. Вызов закрыт.",
-                            color=COLORS["warning"],
-                        ),
-                        view=self,
-                    )
-                    return
-                if opponent_user.get("balance", 0) < self.bet:
-                    for child in self.children:
-                        if isinstance(child, discord.ui.Button):
-                            child.disabled = True
-                    await interaction.response.edit_message(
-                        embed=discord.Embed(
-                            title="🃏 МУЛЬТИПЛЕЕР-БЛЭКДЖЕК",
-                            description=f"У {self.opponent.mention} уже не хватает денег на ставку. Вызов закрыт.",
-                            color=COLORS["warning"],
-                        ),
-                        view=self,
-                    )
-                    return
-
-                challenger_user["balance"] -= self.bet
-                opponent_user["balance"] -= self.bet
-                await db.update_user(self.challenger.id, self.guild_id, {"balance": challenger_user["balance"]})
-                await db.update_user(self.opponent.id, self.guild_id, {"balance": opponent_user["balance"]})
-
-        game = BlackjackPvpGame(self.challenger, self.opponent, self.guild_id, self.bet)
-        view = BlackjackPvpView(game)
-        embed = game.get_embed(
-            description=(
-                f"Игрок 1: {self.challenger.mention}\n"
-                f"Игрок 2: {self.opponent.mention}\n"
-                f"Ставка с каждого: **{format_money(self.bet)}**\n"
-                f"Общий банк: **{format_money(self.bet * 2)}**\n"
-                f"Первым ходит: **{game.current_player()['name']}**"
-            )
-        )
-        await interaction.response.edit_message(embed=embed, view=view)
-        view.message = await interaction.original_response()
-
-    @discord.ui.button(label="Отклонить", style=discord.ButtonStyle.danger)
-    async def decline(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = discord.Embed(
-            title="🃏 МУЛЬТИПЛЕЕР-БЛЭКДЖЕК",
-            description=f"{self.opponent.mention} отклонил вызов от {self.challenger.mention}.",
-            color=COLORS["warning"],
-        )
-        await interaction.response.edit_message(embed=embed, view=None)
-        self.message = interaction.message or self.message
-        schedule_message_cleanup(self.message)
-
-
-class BlackjackPvpView(discord.ui.View):
-    def __init__(self, game: BlackjackPvpGame):
-        super().__init__(timeout=120)
-        self.game = game
-        self.message: discord.Message | None = None
-        self._lock = asyncio.Lock()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id not in {player["id"] for player in self.game.players}:
-            await interaction.response.send_message("Это не твоя дуэль в блэкджек.", ephemeral=True)
-            return False
-        if self.game.finished:
-            await interaction.response.send_message("Эта дуэль уже завершена.", ephemeral=True)
-            return False
-        if interaction.user.id != self.game.current_player()["id"]:
-            await interaction.response.send_message(f"Сейчас ход игрока {self.game.current_player()['name']}.", ephemeral=True)
-            return False
-        return True
-
-    def _disable_buttons(self):
-        for child in self.children:
-            if isinstance(child, discord.ui.Button):
-                child.disabled = True
-
-    def _update_player_stats(self, user: dict, game_name: str, bet: int, *, won: bool = False, draw: bool = False):
-        user.setdefault("game_stats", {})
-        user["game_stats"].setdefault(game_name, {"played": 0, "won": 0})
-        user["game_stats"][game_name]["played"] += 1
-        if won:
-            user["game_stats"][game_name]["won"] += 1
-
-        user["games_played"] = user.get("games_played", 0) + 1
-        user["total_wagered"] = user.get("total_wagered", 0) + bet
-        user["last_game"] = game_name
-        user["last_bet"] = bet
-
-        if won:
-            user["win_streak"] = user.get("win_streak", 0) + 1
-            user["best_streak"] = max(user.get("best_streak", 0), user["win_streak"])
-            if user["win_streak"] == 5:
-                user["gems"] += 5
-            elif user["win_streak"] == 10:
-                user["gems"] += 15
-            elif user["win_streak"] == 25:
-                user["gems"] += 50
-            elif user["win_streak"] == 50:
-                user["gems"] += 100
-        elif not draw:
-            user["win_streak"] = 0
-
-    async def _refund_players(self, reason: str, *, cleanup_delay: int = 120):
-        first_id, second_id = sorted([player["id"] for player in self.game.players])
-        async with get_user_lock(first_id):
-            async with get_user_lock(second_id):
-                for player in self.game.players:
-                    user = await db.get_user(player["id"], self.game.guild_id)
-                    if not user:
-                        continue
-                    user["balance"] += self.game.bet
-                    await db.update_user(
-                        player["id"],
-                        self.game.guild_id,
-                        {"balance": user["balance"]},
-                    )
-
-        self.game.finished = True
-        self._disable_buttons()
-        if self.message is not None:
-            embed = self.game.get_embed(description=reason)
-            embed.color = COLORS["warning"]
-            await self.message.edit(embed=embed, view=self)
-            schedule_message_cleanup(self.message, delay_seconds=cleanup_delay)
-
-    async def on_timeout(self):
-        if self.game.finished:
-            return
-        try:
-            await self._refund_players(
-                "Дуэль завершилась по таймауту. Ставки возвращены обоим игрокам.",
-                cleanup_delay=0,
-            )
-        except Exception:
-            pass
-
-    async def _finish_game(self, interaction: discord.Interaction):
-        if self.game.finished:
-            return
-
-        winner = self.game.determine_winner()
-        players_by_id = {player["id"]: player for player in self.game.players}
-        first_id, second_id = sorted(players_by_id.keys())
-
-        async with get_user_lock(first_id):
-            async with get_user_lock(second_id):
-                users = {player_id: await db.get_user(player_id, self.game.guild_id) for player_id in players_by_id.keys()}
-                if not all(users.values()):
-                    await interaction.response.send_message("Не удалось завершить игру: профиль не найден.", ephemeral=True)
-                    return
-
-                if winner is None:
-                    for player_id, user in users.items():
-                        user["balance"] += self.game.bet
-                        self._update_player_stats(user, "blackjack_pvp", self.game.bet, draw=True)
-                        await db.update_user(player_id, self.game.guild_id, _game_user_update_payload(user))
-                        asyncio.create_task(
-                            record_player_progress(
-                                player_id,
-                                self.game.guild_id,
-                                action="play",
-                                amount=1,
-                                games=1,
-                            )
-                        )
-
-                    description = (
-                        f"{self.game.players[0]['mention']} vs {self.game.players[1]['mention']}\n"
-                        f"Итог: **ничья**\n"
-                        f"Обе ставки по **{format_money(self.game.bet)}** возвращены."
-                    )
-                    color = COLORS["info"]
-                else:
-                    loser = next(player for player in self.game.players if player["id"] != winner["id"])
-                    winner_user = users[winner["id"]]
-                    loser_user = users[loser["id"]]
-
-                    winner_user["balance"] += self.game.bet * 2
-                    winner_user["total_won"] = winner_user.get("total_won", 0) + self.game.bet * 2
-                    loser_user["total_lost"] = loser_user.get("total_lost", 0) + self.game.bet
-
-                    self._update_player_stats(winner_user, "blackjack_pvp", self.game.bet, won=True)
-                    self._update_player_stats(loser_user, "blackjack_pvp", self.game.bet, won=False)
-
-                    await db.update_user(winner["id"], self.game.guild_id, _game_user_update_payload(winner_user))
-                    await db.update_user(loser["id"], self.game.guild_id, _game_user_update_payload(loser_user))
-                    asyncio.create_task(
-                        record_player_progress(
-                            winner["id"],
-                            self.game.guild_id,
-                            action="play",
-                            amount=1,
-                            money=self.game.bet * 2,
-                            games=1,
-                            wins=1,
-                        )
-                    )
-                    asyncio.create_task(
-                        record_player_progress(
-                            loser["id"],
-                            self.game.guild_id,
-                            action="play",
-                            amount=1,
-                            games=1,
-                        )
-                    )
-                    await add_xp(winner["id"], self.game.guild_id, 30)
-
-                    description = (
-                        f"{winner['mention']} победил в дуэли против {loser['mention']}.\n"
-                        f"Выигрыш: **{format_money(self.game.bet * 2)}**\n"
-                        f"Банк забран полностью."
-                    )
-                    color = COLORS["success"]
-
-        self.game.finished = True
-        self._disable_buttons()
-        embed = self.game.get_embed(description=description)
-        embed.color = color
-        await interaction.response.edit_message(embed=embed, view=self)
-        self.message = interaction.message or self.message
-        schedule_message_cleanup(self.message)
-
-    @discord.ui.button(label="Ещё карту", style=discord.ButtonStyle.success, row=0)
-    async def hit(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._lock:
-            player = self.game.get_player(interaction.user.id)
-            if player is None:
-                await interaction.response.send_message("Игрок не найден в этой дуэли.", ephemeral=True)
-                return
-
-            player["hand"].append(self.game.deck.pop())
-            total = self.game.hand_value(player["hand"])
-            if total > 21:
-                player["busted"] = True
-            elif total == 21:
-                player["stood"] = True
-
-            if player["busted"] or player["stood"]:
+    @discord.ui.button(label="Ещё", style=discord.ButtonStyle.primary, row=0)
+    async def hit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            uid = interaction.user.id
+            self.game.hands[uid].append(self.game.deck.pop())
+            if self.game.score(uid) >= 21:
+                self.game.stood.add(uid)
                 self.game.advance_turn()
+                if self.game.finished or len(self.game.stood) >= 2:
+                    await self._finish_game(interaction)
+                    return
+            await self.update_message(interaction, embed=self.build_embed(), view=self)
 
-            if self.game.all_locked():
-                await self._finish_game(interaction)
-                return
-
-            await interaction.response.edit_message(embed=self.game.get_embed(), view=self)
-
-    @discord.ui.button(label="Стоп", style=discord.ButtonStyle.primary, row=0)
-    async def stand(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with self._lock:
-            player = self.game.get_player(interaction.user.id)
-            if player is None:
-                await interaction.response.send_message("Игрок не найден в этой дуэли.", ephemeral=True)
-                return
-
-            player["stood"] = True
+    @discord.ui.button(label="Хватит", style=discord.ButtonStyle.secondary, row=0)
+    async def stand_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with self._view_lock:
+            uid = interaction.user.id
+            self.game.stood.add(uid)
             self.game.advance_turn()
-
-            if self.game.all_locked():
+            if self.game.finished or len(self.game.stood) >= 2:
                 await self._finish_game(interaction)
                 return
-
-            await interaction.response.edit_message(embed=self.game.get_embed(), view=self)
-
-
-class MainMenuView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="Профиль", style=discord.ButtonStyle.primary, custom_id="m_prof")
-    async def profile(self, interaction: discord.Interaction, button: discord.ui.Button):
-        from cogs.economy import EconomyCog
-
-        cog = EconomyCog(interaction.client)
-        await cog.profile(interaction)
-
-
-class GamesMenuView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="Блэкджек", style=discord.ButtonStyle.success, custom_id="m_bj")
-    async def bj(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message("Используй `/blackjack <ставка|всё>` или `/bj <ставка|всё>`.", ephemeral=True)
-
-
-class BetModal(discord.ui.Modal):
-    def __init__(self, game_type: str):
-        super().__init__(title=f"Ставка для {game_type.capitalize()}")
-        self.bet = discord.ui.TextInput(label="Сумма", placeholder="100", required=True)
-        self.add_item(self.bet)
-        self.game_type = game_type
-
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            bet = int(self.bet.value)
-            if bet <= 0:
-                raise ValueError
-        except ValueError:
-            await interaction.response.send_message("Введи корректную ставку.", ephemeral=True)
-            return
-
-        if self.game_type == "slots":
-            from cogs.games_core import GamesCoreCog
-
-            cog = GamesCoreCog(interaction.client)
-            await cog.slots(interaction, bet)
+            await self.update_message(interaction, embed=self.build_embed(), view=self)

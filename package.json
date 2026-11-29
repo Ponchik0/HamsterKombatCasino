@@ -1,0 +1,13 @@
+{
+  "name": "hamsterkombat-casino-bot",
+  "version": "1.0.0",
+  "description": "Node.js launcher and health server for HamsterKombat Casino bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "bot": "python main.py"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

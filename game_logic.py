@@ -1,124 +1,119 @@
+from __future__ import annotations
+
 import random
+from typing import Iterable
+
+SUITS: tuple[str, ...] = ("♠️", "♥️", "♦️", "♣️")
+RANKS: tuple[str, ...] = ("2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
+ROULETTE_RED_NUMBERS: frozenset[int] = frozenset(
+    {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+)
 
 
-class Games:
-    @staticmethod
-    def blackjack(bet: int) -> tuple[str, int, str]:
-        cards = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"] * 4
-        random.shuffle(cards)
-
-        def card_value(card: str) -> int:
-            if card in {"J", "Q", "K"}:
-                return 10
-            if card == "A":
-                return 11
-            return int(card)
-
-        def hand_value(hand: list[str]) -> int:
-            value = sum(card_value(card) for card in hand)
-            aces = hand.count("A")
-            while value > 21 and aces:
-                value -= 10
-                aces -= 1
-            return value
-
-        player_hand = [cards.pop(), cards.pop()]
-        dealer_hand = [cards.pop(), cards.pop()]
-        player_value = hand_value(player_hand)
-        dealer_value = hand_value(dealer_hand)
-
-        while dealer_value < 17:
-            dealer_hand.append(cards.pop())
-            dealer_value = hand_value(dealer_hand)
-
-        desc = (
-            f"**Твои карты:** {' '.join(player_hand)} = {player_value}\n"
-            f"**Карты дилера:** {' '.join(dealer_hand)} = {dealer_value}\n\n"
-        )
-
-        if player_value > 21:
-            return "lose", 0, desc + f"❌ Перебор. Ты проиграл {bet:,}$."
-        if dealer_value > 21 or player_value > dealer_value:
-            return "win", 2, desc + f"✅ Победа. Ты выиграл {bet * 2:,}$."
-        if player_value == dealer_value:
-            return "draw", 1, desc + "🤝 Ничья. Ставка возвращена."
-        return "lose", 0, desc + f"❌ Проигрыш. Ты потерял {bet:,}$."
-
-    @staticmethod
-    def roulette(bet: int, bet_type: str, value: str = None) -> tuple[str, int, str]:
-        number = random.randint(0, 36)
-        color = "green" if number == 0 else ("red" if number in [1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36] else "black")
-        color_label = {"red": "красное", "black": "чёрное", "green": "зелёное"}[color]
-
-        desc = f"🎡 Выпало: **{number} ({color_label})**\n\n"
-
-        won = False
-        multiplier = 0
-        if bet_type == "number" and value and int(value) == number:
-            multiplier = 35
-            won = True
-        elif bet_type == "color" and value and value.lower() == color:
-            multiplier = 2
-            won = True
-        elif bet_type == "even" and number % 2 == 0 and number != 0:
-            multiplier = 2
-            won = True
-        elif bet_type == "odd" and number % 2 == 1:
-            multiplier = 2
-            won = True
-        elif bet_type == "low" and 1 <= number <= 18:
-            multiplier = 2
-            won = True
-        elif bet_type == "high" and 19 <= number <= 36:
-            multiplier = 2
-            won = True
-
-        if won:
-            return "win", multiplier, desc + f"✅ Победа. Выигрыш: {bet * multiplier:,}$ (x{multiplier})."
-        return "lose", 0, desc + f"❌ Проигрыш. Потеряно: {bet:,}$."
-
-    @staticmethod
-    def slots(bet: int) -> tuple[str, int, str]:
-        symbols = ["🍒", "🍋", "🔔", "💎", "✨", "💰", "7️⃣"]
-        weights = [30, 25, 20, 15, 7, 2, 1]
-        reels = random.choices(symbols, weights=weights, k=3)
-        desc = f"**[ {reels[0]} | {reels[1]} | {reels[2]} ]**\n\n"
-
-        if reels[0] == reels[1] == reels[2]:
-            if reels[0] == "7️⃣":
-                return "jackpot", 0, desc + "🎰 СУПЕР-ДЖЕКПОТ! Ты сорвал главный куш."
-            multipliers = {"🍒": 5, "🍋": 7, "🔔": 10, "💎": 15, "✨": 25, "💰": 50}
-            multiplier = multipliers[reels[0]]
-            return "win", multiplier, desc + f"🎉 Джекпот! Выигрыш: {bet * multiplier:,}$."
-
-        if reels[0] == reels[1] or reels[1] == reels[2] or reels[0] == reels[2]:
-            return "win", 2, desc + f"✅ Два совпадения. Выигрыш: {bet * 2:,}$."
-
-        return "lose", 0, desc + f"❌ Не повезло. Потеряно: {bet:,}$."
-
-    @staticmethod
-    def dice(bet: int, prediction: int) -> tuple[str, int, str]:
-        dice1 = random.randint(1, 6)
-        dice2 = random.randint(1, 6)
-        total = dice1 + dice2
-        desc = f"🎲 Кости: **[{dice1}] [{dice2}] = {total}**\n🎯 Твой прогноз: **{prediction}**\n\n"
-
-        if total == prediction:
-            return "win", 10, desc + f"✅ Точное попадание. Выигрыш: {bet * 10:,}$ (x10)."
-        if abs(total - prediction) == 1:
-            return "win", 2, desc + f"✅ Очень близко. Выигрыш: {bet * 2:,}$ (x2)."
-        return "lose", 0, desc + f"❌ Мимо. Потеряно: {bet:,}$."
-
-    @staticmethod
-    def coinflip(bet: int, choice: str) -> tuple[str, int, str]:
-        result = random.choice(["heads", "tails"])
-        result_label = "орёл" if result == "heads" else "решка"
-        choice_label = "орёл" if choice == "heads" else "решка"
-        desc = f"Твой выбор: **{choice_label}**\nВыпало: **{result_label}**\n\n"
-
-        if result == choice:
-            return "win", 2, desc + f"✅ Победа. Выигрыш: {bet * 2:,}$."
-        return "lose", 0, desc + f"❌ Проигрыш. Потеряно: {bet:,}$."
+def create_deck(num_decks: int = 1) -> list[tuple[str, str]]:
+    """Build and shuffle a standard 52-card deck."""
+    deck = [(rank, suit) for _ in range(max(1, num_decks)) for suit in SUITS for rank in RANKS]
+    random.shuffle(deck)
+    return deck
 
 
-games = Games()
+def calculate_hand_value(hand: Iterable[tuple[str, str]]) -> int:
+    """Calculate optimal blackjack hand score handling soft Aces (11 -> 1)."""
+    value = 0
+    aces = 0
+    for rank, _ in hand:
+        if rank in ("J", "Q", "K"):
+            value += 10
+        elif rank == "A":
+            value += 11
+            aces += 1
+        else:
+            value += int(rank)
+
+    while value > 21 and aces > 0:
+        value -= 10
+        aces -= 1
+    return value
+
+
+def format_card(card: tuple[str, str]) -> str:
+    rank, suit = card
+    return f"`{rank}{suit}`"
+
+
+def format_hand(hand: Iterable[tuple[str, str]], *, hide_second: bool = False) -> str:
+    cards = list(hand)
+    if not cards:
+        return "—"
+    if hide_second and len(cards) >= 2:
+        return f"{format_card(cards[0])} `[🂠 ?]`"
+    return " ".join(format_card(c) for c in cards)
+
+
+def resolve_roulette_color(number: int) -> str:
+    """Return 'green', 'red', or 'black' for European roulette number 0..36."""
+    if number == 0:
+        return "green"
+    return "red" if number in ROULETTE_RED_NUMBERS else "black"
+
+
+def evaluate_roulette_bet(bet_choice: str, roll: int, bet_amount: int) -> tuple[bool, int, str]:
+    """Return (won, payout_total, normalized_choice_label) for European roulette."""
+    choice = str(bet_choice or "").strip().lower()
+    color = resolve_roulette_color(roll)
+
+    if choice.isdigit():
+        num = int(choice)
+        if 0 <= num <= 36:
+            won = roll == num
+            return won, (bet_amount * 36 if won else 0), f"Число {num}"
+
+    aliases = {
+        "red": "red",
+        "красное": "red",
+        "к": "red",
+        "black": "black",
+        "чёрное": "black",
+        "черное": "black",
+        "ч": "black",
+        "green": "green",
+        "зелёное": "green",
+        "зеленое": "green",
+        "zero": "green",
+        "зеро": "green",
+        "even": "even",
+        "чёт": "even",
+        "чет": "even",
+        "четное": "even",
+        "odd": "odd",
+        "нечет": "odd",
+        "нечёт": "odd",
+        "нечетное": "odd",
+        "1-18": "low",
+        "low": "low",
+        "19-36": "high",
+        "high": "high",
+    }
+    norm = aliases.get(choice, choice)
+    if norm == "red":
+        won = color == "red"
+        return won, (bet_amount * 2 if won else 0), "🔴 Красное"
+    if norm == "black":
+        won = color == "black"
+        return won, (bet_amount * 2 if won else 0), "⚫ Чёрное"
+    if norm == "green":
+        won = roll == 0
+        return won, (bet_amount * 14 if won else 0), "🟢 Зеро (0)"
+    if norm == "even":
+        won = roll != 0 and roll % 2 == 0
+        return won, (bet_amount * 2 if won else 0), "Чётное"
+    if norm == "odd":
+        won = roll % 2 == 1
+        return won, (bet_amount * 2 if won else 0), "Нечётное"
+    if norm == "low":
+        won = 1 <= roll <= 18
+        return won, (bet_amount * 2 if won else 0), "1–18"
+    if norm == "high":
+        won = 19 <= roll <= 36
+        return won, (bet_amount * 2 if won else 0), "19–36"
+    raise ValueError(f"Unsupported roulette choice: {bet_choice}")

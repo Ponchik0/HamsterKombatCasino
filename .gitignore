@@ -34,3 +34,8 @@ logs/
 *.db
 *.sqlite
 *.sqlite3
+
+# Инструменты и кэш
+.pytest_cache/
+.ruff_cache/
+node_modules/

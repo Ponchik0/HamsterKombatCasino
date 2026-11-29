@@ -1,187 +1,120 @@
+from __future__ import annotations
+
 import discord
-from discord import app_commands
+from discord import app_commands, ui
 from discord.ext import commands
 
-from config import COLORS
-from utils import check_channel, schedule_message_cleanup, send_wrong_channel_message
+from ui.components import BaseView
+from ui.theme import make_embed
+from utils import check_channel, safe_defer, safe_edit_original_response, send_wrong_channel_message
+
+HELP_SECTIONS: dict[str, tuple[str, str]] = {
+    "overview": (
+        "Справочник команд",
+        "Выбери нужный раздел в списке ниже:\n\n"
+        "• **Экономика и Банк** — заработок, профиль, переводы и вклады\n"
+        "• **Казино и Кейсы** — блэкджек, рулетка, слоты, кости, колесо\n"
+        "• **Рыбалка и Вылазки** — локации, погода, раскопки и погружения\n"
+        "• **Дом и Бизнесы** — криптоподвал, сад, аренда, мебель и биржа\n"
+        "• **Прогрессия и Кланы** — боевой пропуск, квесты, контракты, рынок",
+    ),
+    "economy": (
+        "Экономика и Банк",
+        "• `/profile [@игрок]` — профиль, баланс, кастомизация и трофей\n"
+        "• `/daily` / `/hourly` — регулярные бонусы (ускоряются с VIP)\n"
+        "• `/work` / `/crime` / `/slut` — заработок на сменах и рисковых делах\n"
+        "• `/bank` — счёт, вклад под +15% за 24ч и история операций\n"
+        "• `/transfer @игрок <сумма>` — перевод наличных другому игроку",
+    ),
+    "casino": (
+        "Казино, Кейсы и PvP",
+        "• `/blackjack` (`/bj`) — против дилера или `@игрок` в PvP\n"
+        "• `/roulette <ставка> <выбор>` — рулетка (`red`, `black`, `green`, `0-36`)\n"
+        "• `/slots <ставка>` — игровой автомат\n"
+        "• `/dice <ставка> [higher|lower|exact]` — кости (до ×5)\n"
+        "• `/cases` / `/opencase` — кейсы с деньгами, гемами и бустами\n"
+        "• `/fortunewheel` — ежедневный спин колеса",
+    ),
+    "fishing": (
+        "Рыбалка, Инвентарь и Вылазки",
+        "• `/fish` — ловля рыбы со сменой погоды, времени суток и ивентами\n"
+        "• `/inventory` — садок (блокировка, продажа), кейсы, предметы и урожай\n"
+        "• `/dig` / `/dive` — раскопки и погружения (усиливаются предметами с `/blackmarket`)",
+    ),
+    "property": (
+        "Дом, Магазин и Бизнесы",
+        "• `/house` — управление домом, улучшениями, подвалом с GPU, садом и арендой\n"
+        "• `/businesses` / `/mybusinesses` — покупка 30 видов бизнесов, сбор и автосбор\n"
+        "• `/shop` — VIP, обмен гемов, титулы, темы, дома, снасти, семена и щит",
+    ),
+    "systems": (
+        "Прогрессия, Кланы и Утилиты",
+        "• `/battlepass` (`/bp`) • `/quests` • `/contracts` • `/blackmarket`\n"
+        "• `/timers` — текущие перезарядки и прогноз клёва\n"
+        "• `/top`, `/stats`, `/rank`, `/steal`, `/duel`, `/create_clan`, `/lottery`\n"
+        "• `/updates` — список изменений • `/setting` — настройка канала (админы)",
+    ),
+}
 
 
-def _build_info_embed(title: str, description: str, color: int) -> discord.Embed:
-    embed = discord.Embed(title=title, description=description, color=color)
-    embed.set_footer(text="HO Help")
-    return embed
+class HelpView(BaseView):
+    """Standard Embed + BaseView interactive command reference."""
 
+    def __init__(self, user_id: int, actor: discord.abc.User):
+        super().__init__(owner_id=user_id, timeout=180.0)
+        self.actor = actor
+        self.section_key = "overview"
+        self._build()
 
-class HoHelpView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=120)
-        self.message: discord.Message | None = None
+    def _build(self) -> None:
+        self.clear_items()
+        opts = [
+            discord.SelectOption(label="Обзор систем", value="overview", default=(self.section_key == "overview")),
+            discord.SelectOption(label="Экономика и Банк", value="economy", default=(self.section_key == "economy")),
+            discord.SelectOption(label="Казино, Кейсы и PvP", value="casino", default=(self.section_key == "casino")),
+            discord.SelectOption(label="Рыбалка и Вылазки", value="fishing", default=(self.section_key == "fishing")),
+            discord.SelectOption(label="Дом, Магазин и Бизнесы", value="property", default=(self.section_key == "property")),
+            discord.SelectOption(label="Прогрессия, Кланы и Утилиты", value="systems", default=(self.section_key == "systems")),
+        ]
+        sel = ui.Select(placeholder="Выбрать раздел...", options=opts, row=0)
+        sel.callback = self._on_select
+        self.add_item(sel)
 
-    async def on_timeout(self):
-        for child in self.children:
-            if hasattr(child, "disabled"):
-                child.disabled = True
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                pass
-            schedule_message_cleanup(self.message, delay_seconds=0)
-
-    @discord.ui.button(label="Экономика", style=discord.ButtonStyle.primary, row=0)
-    async def economy_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Экономика и профиль",
-            (
-                "`/profile`, `/stats`, `/rank`, `/top`\n"
-                "`/daily`, `/hourly`, `/work`, `/crime`, `/slut`\n"
-                "`/bank`, `/transfer`\n\n"
-                "Баланс, банк, заработок, профиль и таблицы лидеров."
-            ),
-            COLORS["gold"],
+    def build_embed(self) -> discord.Embed:
+        title, desc = HELP_SECTIONS.get(self.section_key, HELP_SECTIONS["overview"])
+        return make_embed(
+            title=title,
+            description=desc,
+            color="primary",
+            thumbnail=self.actor.display_avatar.url,
+            footer="Используй меню ниже для переключения разделов",
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @discord.ui.button(label="Игры", style=discord.ButtonStyle.success, row=0)
-    async def games_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Игры и PvP",
-            (
-                "`/blackjack`, `/bj`, `/roulette`, `/slots`, `/dice`\n"
-                "`/steal`, `/duel`\n"
-                "`/cases`, `/opencase`, `/fortunewheel`\n"
-                "`/lottery`, `/buy_ticket`, `/draw_lottery`\n\n"
-                "Казино-режимы, дуэли, кражи, кейсы и колесо фортуны."
-            ),
-            COLORS["success"],
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Рыбалка", style=discord.ButtonStyle.secondary, row=0)
-    async def fishing_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Рыбалка и инвентарь",
-            (
-                "`/fish`, `/inventory`, `/timers`, `/shop`\n\n"
-                "Удочки, снасти, наживка, споты, хот-споты, мир рыбалки, "
-                "ивенты и весь улов в одном инвентаре."
-            ),
-            COLORS["info"],
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Дом", style=discord.ButtonStyle.danger, row=0)
-    async def house_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Дом и майнинг",
-            (
-                "`/house`, `/shop`\n\n"
-                "Недвижимость, аренда, огород, крипта, мебель и добыча."
-            ),
-            COLORS["warning"],
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Бизнес", style=discord.ButtonStyle.primary, row=1)
-    async def business_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Бизнесы",
-            (
-                "`/businesses`, `/mybusinesses`\n\n"
-                "Покупка бизнесов, сбор прибыли и управление улучшениями."
-            ),
-            COLORS["error"],
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Системы", style=discord.ButtonStyle.primary, row=1)
-    async def systems_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Системы и события",
-            (
-                "`/contracts`, `/blackmarket`, `/updates`\n\n"
-                "Контракты, черный рынок и свежие заметки об обновлениях."
-            ),
-            COLORS["purple"],
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Магазин", style=discord.ButtonStyle.secondary, row=1)
-    async def shop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Магазин и сезон",
-            (
-                "`/shop`, `/battlepass`, `/bp`\n\n"
-                "Главный магазин со вкладками VIP, обмена, рыбалки, недвижимости, садоводства, мебели и боевого пропуска."
-            ),
-            COLORS["info"],
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Комьюнити", style=discord.ButtonStyle.secondary, row=1)
-    async def community_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = _build_info_embed(
-            "Кланы и навигация",
-            (
-                "`/create_clan`, `/clan_info`, `/clan_invite`, `/hohelp`\n\n"
-                "Клановые команды и быстрый возврат к общему меню бота."
-            ),
-            COLORS["success"],
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        async with self._view_lock:
+            self.section_key = interaction.data["values"][0]
+            self._build()
+            await self.update_message(interaction, embed=self.build_embed(), view=self)
 
 
 class HelpCog(commands.Cog, name="Help"):
-    def __init__(self, bot):
+    def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="hohelp", description="Показать меню со всеми системами и командами бота")
+    @app_commands.command(name="hohelp", description="Справка по командам бота")
     async def hohelp(self, interaction: discord.Interaction):
         if not await check_channel(interaction):
             await send_wrong_channel_message(interaction)
             return
-
-        bot_user = interaction.client.user or interaction.user
-        embed = discord.Embed(
-            title="HO Help",
-            description=(
-                "Здесь собраны все основные системы бота: экономика, игры, рыбалка, кейсы, "
-                "бизнесы, дом, кланы, сезон и черный рынок.\n"
-                "Нажми нужную кнопку ниже, чтобы быстро открыть список команд по разделу."
-            ),
-            color=COLORS["gold"],
-        )
-        embed.set_thumbnail(url=bot_user.display_avatar.url)
-        embed.add_field(
-            name="Что умеет бот",
-            value=(
-                "Экономика и банк\n"
-                "Казино-игры и PvP\n"
-                "Рыбалка с инвентарем и мировыми событиями\n"
-                "Кейсы, лотерея и черный рынок\n"
-                "Дома, бизнесы, кланы и сезонный пропуск"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="Быстрый старт",
-            value=(
-                "`/profile`, `/shop`, `/battlepass`\n"
-                "`/fish`, `/inventory`, `/cases`\n"
-                "`/businesses`, `/house`, `/contracts`"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="Разделы",
-            value="Экономика | Игры | Рыбалка | Дом | Бизнес | Системы | Магазин | Комьюнити",
-            inline=False,
-        )
-        embed.set_footer(text="Открой нужный раздел кнопками ниже")
-        view = HoHelpView()
-        await interaction.response.send_message(embed=embed, view=view)
-        view.message = await interaction.original_response()
+        if not await safe_defer(interaction):
+            return
+        view = HelpView(interaction.user.id, interaction.user)
+        if await safe_edit_original_response(interaction, embed=view.build_embed(), view=view):
+            try:
+                view.message = await interaction.original_response()
+            except Exception:
+                pass
 
 
-async def setup(bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(HelpCog(bot))

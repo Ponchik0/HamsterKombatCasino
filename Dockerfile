@@ -1,22 +1,15 @@
-# Используем Python 3.12 slim образ (3.13 имеет проблемы совместимости с aiohttp)
-FROM python:3.12-slim
+FROM python:3.11-slim
 
-# Устанавливаем рабочую директорию
-WORKDIR /app
-
-# Копируем requirements.txt
-COPY requirements.txt .
-
-# Устанавливаем build tools для компиляции C-расширений
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
+    nodejs \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
-# Устанавливаем зависимости (только pre-built wheels для aiohttp)
-RUN pip install --no-cache-dir --only-binary aiohttp -r requirements.txt
+WORKDIR /app
 
-# Копируем весь код
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
 COPY . .
 
-# Запуск бота
-CMD ["python", "casino_bot.py"]
+CMD ["node", "index.js"]
